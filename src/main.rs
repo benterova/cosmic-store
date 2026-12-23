@@ -79,6 +79,7 @@ mod priority;
 
 mod stats;
 
+mod debian;
 mod preview_cache;
 
 mod screenshot_image;
@@ -95,6 +96,7 @@ mod search;
 mod storage;
 use storage::{Estimate, Space, Usage};
 
+mod swipe;
 mod tablet;
 
 mod view;
@@ -334,9 +336,10 @@ pub enum Message {
     Notification(Arc<Mutex<notify_rust::NotificationHandle>>),
     OpenDesktopId(String),
     Operation(OperationKind, BackendName, AppId, Arc<AppInfo>),
-    OperationStart(Operation),
     PeriodicUpdateCheck,
     PendingComplete(u64),
+    /// The distribution has the application with this id, too
+    PackageFound(AppId, debian::Package),
     /// The cost of installing the application with this id. `None` if it could not be found out
     Planned(AppId, Option<Estimate>),
     RemoveUnused,
@@ -408,6 +411,8 @@ pub enum DialogPage {
     RepositoryAddError(String),
     RepositoryRemove(BackendName, RepositoryRemoveError),
     Uninstall(BackendName, AppId, Arc<AppInfo>),
+    /// Runtimes that nothing needs any more, and their size
+    RemoveUnused(u64),
     Place(AppId),
 }
 
@@ -453,6 +458,8 @@ pub struct Selected {
     pub addons_view_more: bool,
     /// `None` while it is being found out
     pub cost: Option<Option<Estimate>>,
+    /// A package of the distribution that takes much less space
+    pub package: Option<debian::Package>,
     /// The enlarged screenshot of the gallery
     pub screenshot_full: Option<(usize, widget::image::Handle)>,
 }
@@ -523,6 +530,8 @@ pub struct App {
     pub space: Option<Space>,
     pub usage: BTreeMap<BackendName, Usage>,
     /// Size of the data that applications keep, by id
+    /// An application was removed here, so ask about the runtimes that it leaves
+    offer_unused: Option<BackendName>,
     pub data_sizes: HashMap<String, u64>,
     pub cancels: HashMap<u64, backend::Cancel>,
     pub refreshed: bool,
@@ -1199,6 +1208,7 @@ impl App {
             addons,
             addons_view_more: false,
             cost: None,
+            package: None,
             screenshot_full: None,
         });
         self.show_more = false;
@@ -2294,6 +2304,7 @@ impl Application for App {
             show_more: false,
             space: None,
             usage: BTreeMap::new(),
+            offer_unused: None,
             data_sizes: HashMap::new(),
             cancels: HashMap::new(),
             refreshed: false,
@@ -2466,6 +2477,11 @@ impl Application for App {
 
     fn dialog(&self) -> Option<Element<'_, Message>> {
         // Screenshot gallery overlay takes precedence over other dialogs
+        if self.tablet
+            && let Some(gallery) = self.tablet_gallery()
+        {
+            return Some(gallery);
+        }
         if let Some(gallery) = self.screenshot_gallery_view() {
             return Some(gallery);
         }
@@ -2483,9 +2499,11 @@ impl Application for App {
                     .body(body)
                     .icon(widget::icon::from_name("dialog-error").size(64))
                     //TODO: retry action
-                    .primary_action(
-                        widget::button::standard(fl!("cancel")).on_press(Message::DialogCancel),
-                    )
+                    .primary_action(self.dialog_button(
+                        fl!("cancel"),
+                        theme::Button::Standard,
+                        Message::DialogCancel,
+                    ))
             }
             DialogPage::RepositoryAddError(err) => {
                 widget::dialog()
@@ -2493,9 +2511,11 @@ impl Application for App {
                     .body(err)
                     .icon(widget::icon::from_name("dialog-error").size(64))
                     //TODO: retry action
-                    .primary_action(
-                        widget::button::standard(fl!("cancel")).on_press(Message::DialogCancel),
-                    )
+                    .primary_action(self.dialog_button(
+                        fl!("cancel"),
+                        theme::Button::Standard,
+                        Message::DialogCancel,
+                    ))
             }
             DialogPage::RepositoryRemove(_backend_name, repo_rm) => {
                 let mut list = widget::list::list_column();
@@ -2531,14 +2551,18 @@ impl Application for App {
                             Length::Fill
                         }),
                     )
-                    .primary_action(
-                        widget::button::destructive(fl!("remove")).on_press(Message::DialogConfirm),
-                    )
-                    .secondary_action(
-                        widget::button::standard(fl!("cancel")).on_press(Message::DialogCancel),
-                    )
+                    .primary_action(self.dialog_button(
+                        fl!("remove"),
+                        theme::Button::Destructive,
+                        Message::DialogConfirm,
+                    ))
+                    .secondary_action(self.dialog_button(
+                        fl!("cancel"),
+                        theme::Button::Standard,
+                        Message::DialogCancel,
+                    ))
             }
-            DialogPage::Uninstall(backend_name, _id, info) => {
+            DialogPage::Uninstall(backend_name, id, info) => {
                 let is_flatpak = backend_name.is_flatpak();
                 let mut dialog = widget::dialog()
                     .title(fl!("uninstall-app", name = info.name.as_str()))
@@ -2553,20 +2577,45 @@ impl Application for App {
                 if is_flatpak {
                     dialog = dialog.control(
                         widget::checkbox(self.uninstall_purge_data)
-                            .label(fl!("delete-app-data"))
+                            .label(match self.data_sizes.get(id.normalized()) {
+                                Some(&size) if size > 0 => {
+                                    fl!("delete-app-data-size", size = storage::format_size(size))
+                                }
+                                _ => fl!("delete-app-data"),
+                            })
                             .on_toggle(Message::ToggleUninstallPurgeData),
                     );
                 }
 
                 dialog
-                    .primary_action(
-                        widget::button::destructive(fl!("uninstall"))
-                            .on_press(Message::DialogConfirm),
-                    )
-                    .secondary_action(
-                        widget::button::standard(fl!("cancel")).on_press(Message::DialogCancel),
-                    )
+                    .primary_action(self.dialog_button(
+                        fl!("uninstall"),
+                        theme::Button::Destructive,
+                        Message::DialogConfirm,
+                    ))
+                    .secondary_action(self.dialog_button(
+                        fl!("cancel"),
+                        theme::Button::Standard,
+                        Message::DialogCancel,
+                    ))
             }
+            DialogPage::RemoveUnused(size) => widget::dialog()
+                .title(fl!("remove-unused-title"))
+                .body(fl!(
+                    "remove-unused-body",
+                    size = storage::format_size(*size)
+                ))
+                .icon(widget::icon::from_name(Self::APP_ID).size(64))
+                .primary_action(self.dialog_button(
+                    fl!("remove"),
+                    theme::Button::Suggested,
+                    Message::DialogConfirm,
+                ))
+                .secondary_action(self.dialog_button(
+                    fl!("keep"),
+                    theme::Button::Standard,
+                    Message::DialogCancel,
+                )),
             DialogPage::Place(id) => widget::dialog()
                 .title(fl!("place-applet"))
                 .body(fl!("place-applet-desc"))
@@ -2575,13 +2624,16 @@ impl Application for App {
                         .on_activate(Message::SelectPlacement)
                         .minimum_button_width(0),
                 )
-                .primary_action(
-                    widget::button::suggested(fl!("place-and-refine"))
-                        .on_press(Message::PlaceApplet(id.clone())),
-                )
-                .secondary_action(
-                    widget::button::standard(fl!("cancel")).on_press(Message::DialogCancel),
-                ),
+                .primary_action(self.dialog_button(
+                    fl!("place-and-refine"),
+                    theme::Button::Suggested,
+                    Message::PlaceApplet(id.clone()),
+                ))
+                .secondary_action(self.dialog_button(
+                    fl!("cancel"),
+                    theme::Button::Standard,
+                    Message::DialogCancel,
+                )),
         };
 
         Some(dialog.into())
@@ -3180,6 +3232,9 @@ impl Application for App {
                                                     e
                                                 );
                                             }
+                                            tokio::task::spawn_blocking(
+                                                preview_cache::enforce_size_limit,
+                                            );
                                             let _ = msg_tx
                                                 .send(Message::SelectedScreenshot(
                                                     screenshot_i,

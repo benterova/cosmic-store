@@ -11,8 +11,8 @@ use tokio::sync::Notify;
 /// Maximum number of URLs to take from queue per tick
 const MAX_BATCH_SIZE: usize = 5;
 
-/// Maximum cache size in bytes (250 MB)
-const MAX_CACHE_BYTES: u64 = 250 * 1024 * 1024;
+/// Maximum cache size in bytes (60 MB)
+const MAX_CACHE_BYTES: u64 = 60 * 1024 * 1024;
 
 /// Convert a URL + app version to a cache file path using a hash. Including the
 /// version means a new app release gets a distinct key and refetches its

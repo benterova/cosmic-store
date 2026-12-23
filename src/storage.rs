@@ -7,6 +7,9 @@ use std::{collections::BTreeMap, ffi::CString, os::unix::ffi::OsStrExt, path::Pa
 /// Below this much free space after an installation the store warns.
 pub const RESERVE: u64 = 2 * 1000 * 1000 * 1000;
 
+/// Unused runtimes below this size do not deserve a question after an uninstallation.
+pub const WORTH_ASKING: u64 = 20 * 1000 * 1000;
+
 /// Flatpak fetches only the configured languages of a `.Locale` extension, but reports the size of all of them.
 /// This is the part that one language usually has.
 const LOCALE_SHARE: u64 = 25;

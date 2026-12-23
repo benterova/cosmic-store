@@ -109,6 +109,14 @@ impl App {
                     && selected.id == id
                 {
                     selected.cost = Some(cost);
+                    return self.find_package();
+                }
+            }
+            Message::PackageFound(id, package) => {
+                if let Some(selected) = &mut self.selected_opt
+                    && selected.id == id
+                {
+                    selected.package = Some(package);
                 }
             }
             Message::RefreshIfOld => {
@@ -116,19 +124,21 @@ impl App {
                 return self.update_backends(true);
             }
             Message::RemoveUnused => {
-                for (backend_name, usage) in &self.usage {
-                    if usage.unused() > 0 {
-                        let operation = Operation {
-                            kind: OperationKind::RemoveUnused,
-                            backend_name: *backend_name,
-                            package_ids: Vec::new(),
-                            infos: Vec::new(),
-                        };
-                        return self.handle_update(Message::OperationStart(operation));
-                    }
+                let backends: Vec<_> = self
+                    .usage
+                    .iter()
+                    .filter(|x| x.1.unused() > 0)
+                    .map(|x| *x.0)
+                    .collect();
+                for backend_name in backends {
+                    self.operation(Operation {
+                        kind: OperationKind::RemoveUnused,
+                        backend_name,
+                        package_ids: Vec::new(),
+                        infos: Vec::new(),
+                    });
                 }
             }
-            Message::OperationStart(operation) => self.operation(operation),
             Message::ScreenshotOpen(i) => {
                 if let Some(selected) = &mut self.selected_opt {
                     selected.screenshot_shown = i;
@@ -174,7 +184,15 @@ impl App {
                 }
             }
             Message::Usage(backend_name, usage, data_sizes) => {
+                let unused = usage.unused();
                 self.usage.insert(backend_name, usage);
+                if self.offer_unused == Some(backend_name) {
+                    self.offer_unused = None;
+                    if unused >= crate::storage::WORTH_ASKING {
+                        self.dialog_pages
+                            .push_back(DialogPage::RemoveUnused(unused));
+                    }
+                }
                 self.data_sizes.extend(data_sizes);
                 self.space = self.free_space();
             }
@@ -246,6 +264,9 @@ impl App {
                         id,
                         info,
                     ));
+                }
+                Some(DialogPage::RemoveUnused(_)) => {
+                    return self.handle_update(Message::RemoveUnused);
                 }
                 _ => {}
             },
@@ -366,15 +387,23 @@ impl App {
                 self.installed = Some(installed);
                 self.waiting_installed
                     .retain(|(name, _, _)| *name != backend_name);
+                // The cost of an application that was just removed
+                let plan = match &self.selected_opt {
+                    Some(x) if x.cost.is_none() => self.plan_selected(),
+                    _ => Task::none(),
+                };
 
                 // Delay `App::update_apps` task to allow backends to catch up.
                 if !self.update_apps_scheduled {
                     self.update_apps_scheduled = true;
-                    return cosmic::Task::future(tokio::time::sleep(
-                        std::time::Duration::from_millis(300),
-                    ))
-                    .discard()
-                    .chain(cosmic::Task::done(action::app(Message::AppsUpdatedStart)));
+                    return Task::batch([
+                        plan,
+                        cosmic::Task::future(tokio::time::sleep(std::time::Duration::from_millis(
+                            300,
+                        )))
+                        .discard()
+                        .chain(cosmic::Task::done(action::app(Message::AppsUpdatedStart))),
+                    ]);
                 }
             }
             Message::AppsUpdated(apps, category_index) => {
@@ -532,7 +561,18 @@ impl App {
                 log::debug!("pending complete {id}");
                 self.cancels.remove(&id);
                 self.space = self.free_space();
+                let mut measure = false;
                 if let Some((op, _)) = self.pending_operations.remove(&id) {
+                    if self.tablet {
+                        match op.kind {
+                            OperationKind::Uninstall { .. } => {
+                                self.offer_unused = Some(op.backend_name);
+                                measure = true;
+                            }
+                            OperationKind::RemoveUnused => measure = true,
+                            _ => {}
+                        }
+                    }
                     for (package_id, info) in op.package_ids.iter().zip(op.infos.iter()) {
                         self.waiting_installed.push((
                             op.backend_name,
@@ -548,7 +588,10 @@ impl App {
                     self.complete_operations.insert(id, op);
                 }
 
-                let mut tasks = Vec::with_capacity(self.backends.len() * 2 + 1);
+                let mut tasks = Vec::with_capacity(self.backends.len() * 2 + 2);
+                if measure {
+                    tasks.push(self.load_usage());
+                }
 
                 // Close progress notification if all relavent operations are finished
                 if self.pending_operations.is_empty() {
@@ -582,14 +625,20 @@ impl App {
                     .remove(&id)
                     .is_some_and(|x| x.load(std::sync::atomic::Ordering::Relaxed));
                 if let Some((op, progress)) = self.pending_operations.remove(&id) {
-                    if !cancelled {
+                    if cancelled {
+                        // Runtimes that were complete already stay behind
+                        self.offer_unused = self.tablet.then_some(op.backend_name);
+                    } else {
                         self.failed_operations.insert(id, (op, progress, err));
                         self.dialog_pages.push_back(DialogPage::FailedOperation(id));
                     }
                 }
                 self.space = self.free_space();
 
-                let mut tasks = Vec::with_capacity(self.backends.len() * 2 + 1);
+                let mut tasks = Vec::with_capacity(self.backends.len() * 2 + 2);
+                if self.offer_unused.is_some() {
+                    tasks.push(self.load_usage());
+                }
 
                 // Close progress notification if all relavent operations are finished
                 if self.pending_operations.is_empty() {
@@ -725,6 +774,9 @@ impl App {
                 if input == self.search_input {
                     if let Some((_, old_results)) = &self.search_results {
                         preserve_icons_from(old_results, &mut results);
+                    }
+                    if self.tablet {
+                        results.retain(|x| !x.id.is_system());
                     }
                     // Clear selected item so search results can be shown
                     self.selected_opt = None;

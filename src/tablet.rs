@@ -22,6 +22,7 @@ use crate::{
     App, BackendName, ContextPage, DialogPage, Message, Selected,
     app_id::AppId,
     app_info::{AppInfo, AppKind, AppUrl},
+    debian,
     explore::ExplorePage,
     fl,
     nav::NavPage,
@@ -29,6 +30,7 @@ use crate::{
     preview_cache,
     search::SearchResult,
     storage::{Estimate, Space, Verdict, directory_size, format_size},
+    swipe::{Swipe, swipe_area},
 };
 
 /// Smallest size of anything that can be touched
@@ -311,8 +313,15 @@ impl App {
         let Some(selected) = &self.selected_opt else {
             return Task::none();
         };
-        if !self.tablet || self.is_installed(selected.backend_name, &selected.id, &selected.info) {
+        if !self.tablet {
             return Task::none();
+        }
+        if self.is_installed(selected.backend_name, &selected.id, &selected.info) {
+            return if self.usage.is_empty() {
+                self.load_usage()
+            } else {
+                Task::none()
+            };
         }
         let Some(backend) = self.backends.get(&selected.backend_name).cloned() else {
             return Task::none();
@@ -336,6 +345,126 @@ impl App {
             .unwrap_or(None);
             action::app(Message::Planned(id, cost))
         })
+    }
+
+    /// Look for a smaller package of the distribution if the selected application costs a lot
+    pub fn find_package(&self) -> Task<Message> {
+        let Some(selected) = &self.selected_opt else {
+            return Task::none();
+        };
+        let Some(Some(cost)) = selected.cost.clone() else {
+            return Task::none();
+        };
+        if !debian::is_worth_a_look(&cost) || selected.package.is_some() {
+            return Task::none();
+        }
+        let id = selected.id.clone();
+        let homepages: Vec<String> = selected
+            .info
+            .urls
+            .iter()
+            .filter_map(|x| match x {
+                AppUrl::Homepage(url) => Some(url.clone()),
+                _ => None,
+            })
+            .collect();
+        Task::future(async move {
+            tokio::task::spawn_blocking(move || {
+                debian::find(id.normalized(), &homepages)
+                    .filter(|x| x.is_better_than(&cost))
+                    .map(|x| Message::PackageFound(id, x))
+            })
+            .await
+            .ok()
+            .flatten()
+            .map_or(action::none(), action::app)
+        })
+    }
+
+    /// A button of a dialog, large enough for a finger on a tablet
+    pub fn dialog_button<'a>(
+        &self,
+        text: String,
+        class: theme::Button,
+        message: Message,
+    ) -> Element<'a, Message> {
+        if self.tablet {
+            action_button(text, class, Some(message))
+        } else {
+            widget::button::text(text)
+                .class(class)
+                .on_press(message)
+                .into()
+        }
+    }
+
+    /// One screenshot on the whole screen. Swipe to the sides for the others, up or down or tap to close it.
+    pub fn tablet_gallery(&self) -> Option<Element<'_, Message>> {
+        let selected = self.selected_opt.as_ref()?;
+        if !selected.screenshot_gallery {
+            return None;
+        }
+        let shown = selected.screenshot_shown;
+        let count = selected.info.screenshots.len();
+        let image = selected
+            .screenshot_full
+            .as_ref()
+            .filter(|x| x.0 == shown)
+            .map(|x| &x.1)
+            .or_else(|| selected.screenshot_images.get(&shown));
+        let picture: Element<'_, Message> = match image {
+            Some(image) => widget::image(image.clone())
+                .width(Length::Fill)
+                .height(Length::Fill)
+                .content_fit(ContentFit::Contain)
+                .into(),
+            None => widget::container(widget::text::body(fl!("loading")))
+                .center(Length::Fill)
+                .into(),
+        };
+        let dots = (0..count).map(|i| {
+            widget::container(widget::space::horizontal())
+                .width(8.0)
+                .height(8.0)
+                .class(theme::Container::custom(move |theme| {
+                    let mut color: Color = theme.cosmic().on_bg_color().into();
+                    color.a = if i == shown { 1.0 } else { 0.35 };
+                    widget::container::Style {
+                        background: Some(Background::Color(color)),
+                        border: cosmic::iced::Border {
+                            radius: 4.0.into(),
+                            ..Default::default()
+                        },
+                        ..Default::default()
+                    }
+                }))
+                .into()
+        });
+        let mut column = widget::column::with_capacity(2)
+            .align_x(Alignment::Center)
+            .push(swipe_area(picture, |swipe| match swipe {
+                Swipe::Previous => Message::ScreenshotGalleryPrev,
+                Swipe::Next => Message::ScreenshotGalleryNext,
+                Swipe::Tap | Swipe::Away => Message::ScreenshotGallery(false),
+            }));
+        if count > 1 {
+            column = column.push(
+                widget::row::with_children(dots.collect::<Vec<_>>())
+                    .spacing(8)
+                    .apply(widget::container)
+                    .padding(10),
+            );
+        }
+        Some(
+            widget::container(column)
+                .width(Length::Fill)
+                .height(Length::Fill)
+                .class(theme::Container::custom(|theme| widget::container::Style {
+                    background: Some(Background::Color(theme.cosmic().bg_color().into())),
+                    ..Default::default()
+                }))
+                .into(),
+        )
     }
 
     /// Measure what is installed
@@ -841,6 +970,20 @@ impl App {
                     });
                 }
             }
+        }
+        if let Some(package) = &selected.package {
+            column = column.push(widget::text::body(fl!(
+                "smaller-package",
+                name = package.name.as_str(),
+                size = format_size(package.installed)
+            )));
+            column = column.push(
+                widget::text::monotext(format!(
+                    "sudo apt install --no-install-recommends {}",
+                    package.name
+                ))
+                .class(theme::Text::Custom(faded)),
+            );
         }
         column.into()
     }
