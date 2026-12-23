@@ -156,3 +156,52 @@ theme = Theme
 match-desktop = Match desktop
 dark = Dark
 light = Light
+
+## Tablet layout
+search-apps = Search apps
+discover = Discover
+installed-short = Installed
+see-all = See all
+tablet-watch = Watch and listen
+tablet-read = Read
+tablet-remote = Work from afar
+tablet-draw = Draw and write by hand
+tablet-play = Light games
+cost = { $download } download, { $installed } on the disk
+cost-unknown = The size is not known. Are you online?
+cost-loading = Finding out the size…
+cost-shared = Includes { $size } of shared parts ({ $runtimes }) that other apps can use, too.
+cost-shared-short = Includes { $size } of shared parts that other apps can use, too.
+space-free = { $free } free
+space-free-of = { $free } free of { $total }
+space-tight = Only { $free } would be left.
+space-too-small = Not enough space: { $free } free. Remove something first.
+space-low = Space is getting low.
+storage = Storage
+apps-size = Apps: { $size }
+runtimes-size = Shared parts: { $size }
+data-size = App data: { $size }
+remove-unused = Remove unused parts ({ $size })
+app-and-data = { $app } app, { $data } data
+only-app = { $app }
+installing-app = Installing { $name }
+updating-app = Updating { $name }
+updating-apps = Updating { $count } apps
+removing-app = Removing { $name }
+removing-unused = Removing unused parts
+and-more = and { $count } more
+show-more = Show more
+show-less = Show less
+about-app = About this app
+whats-new = What is new in { $version }
+up-to-date = Everything is up to date
+updates-count = { $count ->
+    [one] { $count } update
+   *[other] { $count } updates
+}
+shared-parts = Shared parts
+size = Size
+source = Source
+downloads-month = Downloads a month
+license = License
+shared-parts-updates = Shared parts: { $count }

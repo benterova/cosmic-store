@@ -177,6 +177,7 @@ impl Backend for RpmOstree {
     fn operation(
         &self,
         op: &Operation,
+        _cancel: &super::Cancel,
         mut f: Box<dyn FnMut(f32) + 'static>,
     ) -> Result<(), Box<dyn Error>> {
         match &op.kind {

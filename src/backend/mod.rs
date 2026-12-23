@@ -4,10 +4,11 @@ use std::{
     collections::{BTreeMap, HashMap},
     error::Error,
     fmt,
-    sync::Arc,
-    time::Instant,
+    sync::{Arc, atomic::AtomicBool},
+    time::{Duration, Instant},
 };
 
+use crate::storage::{Step, Usage};
 use crate::{AppId, AppInfo, AppstreamCache, GStreamerCodec, Operation};
 
 /// Enum representing the available backend types
@@ -95,9 +96,25 @@ pub trait Backend: fmt::Debug + Send + Sync {
     fn operation(
         &self,
         op: &Operation,
+        cancel: &Cancel,
         f: Box<dyn FnMut(f32) + 'static>,
     ) -> Result<(), Box<dyn Error>>;
+    /// The steps that `op` would take, with their sizes. `None` if the backend cannot tell.
+    fn plan(&self, _op: &Operation) -> Result<Option<Vec<Step>>, Box<dyn Error>> {
+        Ok(None)
+    }
+    /// What is installed and how large it is
+    fn usage(&self) -> Result<Option<Usage>, Box<dyn Error>> {
+        Ok(None)
+    }
+    /// Whether the metadata on the disk is older than `age` and should be fetched again
+    fn is_older_than(&self, _age: Duration) -> bool {
+        false
+    }
 }
+
+/// Set to stop a running operation. Backends look at it when they report progress.
+pub type Cancel = Arc<AtomicBool>;
 
 // BTreeMap for stable sort order
 pub type Backends = BTreeMap<BackendName, Arc<dyn Backend>>;

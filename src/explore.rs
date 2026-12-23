@@ -20,6 +20,12 @@ pub enum ExplorePage {
     MusicAndVideoApps,
     AppsForLearning,
     Utilities,
+    // Start page of the tablet layout
+    TabletWatch,
+    TabletRead,
+    TabletRemote,
+    TabletDraw,
+    TabletPlay,
 }
 
 impl ExplorePage {
@@ -42,6 +48,74 @@ impl ExplorePage {
         ]
     }
 
+    /// Sections of the start page in the tablet layout
+    pub fn tablet() -> &'static [Self] {
+        &[
+            Self::TabletWatch,
+            Self::TabletRead,
+            Self::TabletRemote,
+            Self::TabletDraw,
+            Self::TabletPlay,
+            Self::PopularApps,
+        ]
+    }
+
+    /// Hand-picked applications that work well with a finger or a pen and exist for aarch64 on Flathub. Most of them
+    /// share two runtimes (KDE and freedesktop), which keeps the space they need together small.
+    pub fn picks(&self) -> &'static [&'static str] {
+        match self {
+            Self::TabletWatch => &[
+                "org.kde.haruna",
+                "org.jellyfin.JellyfinDesktop",
+                "io.freetubeapp.FreeTube",
+                "org.kde.kasts",
+                "org.kde.elisa",
+                "com.stremio.Stremio",
+                "de.haeckerfelix.Shortwave",
+                "org.videolan.VLC",
+                "tv.kodi.Kodi",
+            ],
+            Self::TabletRead => &[
+                "org.kde.arianna",
+                "org.kde.okular",
+                "app.opencomic.OpenComic",
+                "com.github.johnfactotum.Foliate",
+                "info.febvre.Komikku",
+                "org.kiwix.desktop",
+                "io.gitlab.news_flash.NewsFlash",
+                "com.calibre_ebook.calibre",
+            ],
+            Self::TabletRemote => &[
+                "com.moonlight_stream.Moonlight",
+                "org.kde.krdc",
+                "org.remmina.Remmina",
+                "com.rustdesk.RustDesk",
+                "org.localsend.localsend_app",
+                "org.onlyoffice.desktopeditors",
+            ],
+            Self::TabletDraw => &[
+                "com.github.flxzt.rnote",
+                "org.kde.krita",
+                "com.github.xournalpp.xournalpp",
+                "org.kde.drawy",
+                "net.drawpile.drawpile",
+                "org.mypaint.MyPaint",
+                "org.inkscape.Inkscape",
+            ],
+            Self::TabletPlay => &[
+                "org.kde.kpat",
+                "uk.org.greenend.chiark.sgtatham.puzzles",
+                "org.kde.ksudoku",
+                "com.shatteredpixel.shatteredpixeldungeon",
+                "org.kde.kblocks",
+                "org.kde.kmahjongg",
+                "io.openrct2.OpenRCT2",
+                "org.scummvm.ScummVM",
+            ],
+            _ => &[],
+        }
+    }
+
     pub fn title(&self) -> String {
         match self {
             Self::EditorsChoice => fl!("editors-choice"),
@@ -58,6 +132,11 @@ impl ExplorePage {
             Self::MusicAndVideoApps => fl!("music-and-video-apps"),
             Self::AppsForLearning => fl!("apps-for-learning"),
             Self::Utilities => fl!("utilities"),
+            Self::TabletWatch => fl!("tablet-watch"),
+            Self::TabletRead => fl!("tablet-read"),
+            Self::TabletRemote => fl!("tablet-remote"),
+            Self::TabletDraw => fl!("tablet-draw"),
+            Self::TabletPlay => fl!("tablet-play"),
         }
     }
 

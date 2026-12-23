@@ -92,6 +92,11 @@ mod nav;
 use search::{CachedExploreResults, GridMetrics, SearchResult};
 mod search;
 
+mod storage;
+use storage::{Estimate, Space, Usage};
+
+mod tablet;
+
 mod view;
 
 mod update;
@@ -122,6 +127,13 @@ fn main() -> Result<(), Box<dyn std::error::Error>> {
     env_logger::Builder::from_env(env_logger::Env::default().default_filter_or("warn"))
         .format_timestamp_millis()
         .init();
+
+    // Loading metadata uses all threads once. Without this each of them keeps memory for itself afterwards.
+    #[cfg(all(target_os = "linux", target_env = "gnu"))]
+    // SAFETY: called before any other thread exists
+    unsafe {
+        libc::mallopt(libc::M_ARENA_MAX, 2);
+    }
 
     localize::localize();
 
@@ -289,6 +301,9 @@ pub enum Message {
     BackendUpdate(BackendName, Arc<dyn Backend>),
     BackendUpdateFinished,
     BackendUpdateStart,
+    /// Go back one step, as the gesture from the screen edge asks for
+    Back,
+    CancelOperation(u64),
     CategoryResults(&'static [Category], Vec<SearchResult>),
     CategoryIconsLoaded(&'static [Category], Vec<(usize, widget::icon::Handle)>),
     CheckUpdates,
@@ -319,8 +334,21 @@ pub enum Message {
     Notification(Arc<Mutex<notify_rust::NotificationHandle>>),
     OpenDesktopId(String),
     Operation(OperationKind, BackendName, AppId, Arc<AppInfo>),
+    OperationStart(Operation),
     PeriodicUpdateCheck,
     PendingComplete(u64),
+    /// The cost of installing the application with this id. `None` if it could not be found out
+    Planned(AppId, Option<Estimate>),
+    RemoveUnused,
+    /// Fetch metadata again if it is old
+    RefreshIfOld,
+    ScreenshotFull(usize, String, u32, u32, Vec<u8>),
+    ScreenshotOpen(usize),
+    SelectNavPage(NavPage),
+    ShowMore(bool),
+    TabletMode(tablet::CompositorConfig),
+    /// Sizes of what a backend has installed, and of the data that the applications keep
+    Usage(BackendName, Usage, HashMap<String, u64>),
     PendingDismiss,
     PendingError(u64, String),
     PendingProgress(u64, f32),
@@ -423,6 +451,10 @@ pub struct Selected {
     pub sources: Vec<SelectedSource>,
     pub addons: Vec<(AppId, Arc<AppInfo>)>,
     pub addons_view_more: bool,
+    /// `None` while it is being found out
+    pub cost: Option<Option<Estimate>>,
+    /// The enlarged screenshot of the gallery
+    pub screenshot_full: Option<(usize, widget::image::Handle)>,
 }
 
 /// The [`App`] stores application-specific state.
@@ -484,6 +516,16 @@ pub struct App {
     /// Prevents multiple instances of `App::update_apps()` tasks
     pub update_apps_scheduled: bool,
     pub uninstall_purge_data: bool,
+    /// Use the layout for touch screens
+    pub tablet: bool,
+    /// The long text on the current page is shown completely
+    pub show_more: bool,
+    pub space: Option<Space>,
+    pub usage: BTreeMap<BackendName, Usage>,
+    /// Size of the data that applications keep, by id
+    pub data_sizes: HashMap<String, u64>,
+    pub cancels: HashMap<u64, backend::Cancel>,
+    pub refreshed: bool,
 }
 
 impl App {
@@ -567,6 +609,7 @@ impl App {
         let id = self.pending_operation_id;
         self.pending_operation_id += 1;
         self.progress_operations.insert(id);
+        self.cancels.insert(id, backend::Cancel::default());
         self.pending_operations.insert(id, (operation, 0.0));
     }
 
@@ -830,6 +873,15 @@ impl App {
                     Some(min_weight)
                 })
             }
+            _ if !explore_page.picks().is_empty() => {
+                Self::generic_search(apps, backends, |id, _info, _installed| {
+                    let picks = explore_page.picks();
+                    picks
+                        .iter()
+                        .position(|pick| *pick == id.normalized())
+                        .map(|x| x as i64)
+                })
+            }
             _ => {
                 let categories = explore_page.categories();
                 Self::category_search_indexed(apps, backends, category_index, categories)
@@ -841,12 +893,13 @@ impl App {
         let apps = self.apps.clone();
         let backends = self.backends.clone();
         let category_index = self.category_index.clone();
+        let pages = self.explore_pages();
 
         abortable_blocking_task(&mut self.explore_results_handle, move |cancel| {
             log::info!("start batched search for all explore pages");
             let overall_start = Instant::now();
             let mut all_results = HashMap::new();
-            for &explore_page in ExplorePage::all() {
+            for &explore_page in pages {
                 if cancel.load(atomic::Ordering::Relaxed) {
                     log::info!("cancelled explore_results_all");
                     return None;
@@ -1145,8 +1198,12 @@ impl App {
             sources,
             addons,
             addons_view_more: false,
+            cost: None,
+            screenshot_full: None,
         });
-        self.update_scroll()
+        self.show_more = false;
+        self.space = self.free_space();
+        Task::batch([self.update_scroll(), self.plan_selected()])
     }
 
     fn scroll_context(&self) -> ScrollContext {
@@ -1230,6 +1287,10 @@ impl App {
 
     /// Queue preview images for explore page sections
     fn queue_explore_previews(&self) {
+        if self.tablet {
+            // Cards of the tablet layout have no pictures, so do not download any
+            return;
+        }
         let spacing = theme::active().cosmic().spacing;
         let GridMetrics { cols, .. } =
             SearchResult::grid_metrics(&spacing, self.grid_width(&spacing));
@@ -1241,6 +1302,9 @@ impl App {
 
     /// Queue preview images for items visible in the scroll viewport
     fn queue_visible_previews(&self, viewport: Option<&scrollable::Viewport>) {
+        if self.tablet {
+            return;
+        }
         let Some(results) = self.current_results() else {
             return;
         };
@@ -2226,7 +2290,15 @@ impl Application for App {
             update_apps_scheduled: false,
             update_apps_in_progress: false,
             uninstall_purge_data: false,
+            tablet: tablet::CompositorConfig::load().tablet_mode,
+            show_more: false,
+            space: None,
+            usage: BTreeMap::new(),
+            data_sizes: HashMap::new(),
+            cancels: HashMap::new(),
+            refreshed: false,
         };
+        app.core.window.show_headerbar = !app.tablet;
 
         // Load cached explore results for instant display
         let cache_start = Instant::now();
@@ -2273,6 +2345,7 @@ impl Application for App {
     fn nav_model(&self) -> Option<&widget::nav_bar::Model> {
         match self.mode {
             Mode::GStreamer { .. } => None,
+            _ if self.tablet => None,
             _ => Some(&self.nav_model),
         }
     }
@@ -2518,6 +2591,9 @@ impl Application for App {
         if self.progress_operations.is_empty() {
             return None;
         }
+        if self.tablet && matches!(self.mode, Mode::Normal) {
+            return self.tablet_footer();
+        }
 
         let cosmic_theme::Spacing {
             space_xxs,
@@ -2658,6 +2734,7 @@ impl Application for App {
         } = theme::spacing();
 
         let content = match &self.mode {
+            Mode::Normal if self.tablet => self.tablet_view(),
             Mode::Normal => widget::responsive(move |mut size| {
                 size.width = size.width.min(MAX_GRID_WIDTH);
                 widget::id_container(
@@ -2819,6 +2896,12 @@ impl Application for App {
 
         let mut subscriptions = vec![
             event::listen_with(|event, status, _window_id| match event {
+                // The back gesture must work while a text field has the focus, too
+                Event::Keyboard(KeyEvent::KeyPressed { key, modifiers, .. })
+                    if tablet::is_back(&key, modifiers) =>
+                {
+                    Some(Message::Back)
+                }
                 Event::Keyboard(KeyEvent::KeyPressed {
                     key,
                     modifiers,
@@ -2859,7 +2942,19 @@ impl Application for App {
             }),
         ];
 
-        if self.config.update_check_interval_minutes > 0 {
+        subscriptions.push(
+            cosmic_config::config_subscription(
+                TypeId::of::<tablet::CompositorConfig>(),
+                tablet::COMPOSITOR_ID.into(),
+                1,
+            )
+            .map(|update: cosmic_config::Update<tablet::CompositorConfig>| {
+                Message::TabletMode(update.config)
+            }),
+        );
+
+        // On a tablet the store looks for updates when it is opened, not on a timer
+        if self.config.update_check_interval_minutes > 0 && !self.tablet {
             let duration =
                 std::time::Duration::from_secs(self.config.update_check_interval_minutes * 60);
             subscriptions
@@ -2867,10 +2962,12 @@ impl Application for App {
         }
 
         // Periodically queue preview images for visible items (catches scrollbar drag, etc.)
-        subscriptions.push(
-            cosmic::iced::time::every(std::time::Duration::from_millis(250))
-                .map(|_| Message::PreviewTick),
-        );
+        if !self.tablet {
+            subscriptions.push(
+                cosmic::iced::time::every(std::time::Duration::from_millis(250))
+                    .map(|_| Message::PreviewTick),
+            );
+        }
 
         if !self.pending_operations.is_empty() {
             #[cfg(feature = "logind")]
@@ -2938,10 +3035,12 @@ impl Application for App {
             let id = *id;
             let backend_opt = self.backends.get(&op.backend_name).cloned();
             let op = op.clone();
+            let cancel = self.cancels.get(&id).cloned().unwrap_or_default();
 
             struct Wrapper {
                 backend: Option<Arc<dyn Backend>>,
                 operation: Operation,
+                cancel: backend::Cancel,
                 id: u64,
             }
 
@@ -2955,15 +3054,18 @@ impl Application for App {
                 Wrapper {
                     backend: backend_opt.clone(),
                     operation: op.clone(),
+                    cancel,
                     id,
                 },
                 |Wrapper {
                      backend,
                      operation: op,
+                     cancel,
                      id,
                  }| {
                     let backend_opt = backend.clone();
                     let op = op.clone();
+                    let cancel = cancel.clone();
                     let id = *id;
                     stream::channel(
                         16,
@@ -2985,7 +3087,7 @@ impl Application for App {
                                     };
                                     let msg_tx = msg_tx.clone();
                                     tokio::task::spawn_blocking(move || {
-                                        match backend.operation(&op, on_progress) {
+                                        match backend.operation(&op, &cancel, on_progress) {
                                             Ok(()) => Ok(()),
                                             Err(err) => {
                                                 match err.downcast_ref::<RepositoryRemoveError>() {

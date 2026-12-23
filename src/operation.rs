@@ -5,8 +5,12 @@ use crate::{AppId, AppInfo, backend::BackendName};
 #[derive(Clone, Debug, Eq, Hash, PartialEq)]
 pub enum OperationKind {
     Install,
-    Uninstall { purge_data: bool },
+    Uninstall {
+        purge_data: bool,
+    },
     Update,
+    /// Remove runtimes that no installed application needs
+    RemoveUnused,
     RepositoryAdd(Vec<RepositoryAdd>),
     RepositoryRemove(Vec<RepositoryRemove>, bool),
 }
@@ -74,6 +78,9 @@ impl Operation {
             OperationKind::Install => "Installing",
             OperationKind::Uninstall { .. } => "Uninstalling",
             OperationKind::Update => "Updating",
+            OperationKind::RemoveUnused => {
+                return format!("Removing unused runtimes ({progress}%)");
+            }
             OperationKind::RepositoryAdd(adds) => {
                 return format!(
                     "Adding repositories {:?} ({}%)",
@@ -101,6 +108,7 @@ impl Operation {
             OperationKind::Install => "Installed",
             OperationKind::Uninstall { .. } => "Uninstalled",
             OperationKind::Update => "Updated",
+            OperationKind::RemoveUnused => return "Removed unused runtimes".to_string(),
             OperationKind::RepositoryAdd(adds) => {
                 return format!("Added repositories {:?}", RepositoryAdd::ids(adds));
             }
@@ -120,6 +128,12 @@ impl Operation {
             OperationKind::Install => "install",
             OperationKind::Uninstall { .. } => "uninstall",
             OperationKind::Update => "update",
+            OperationKind::RemoveUnused => {
+                return (
+                    "Failed to remove unused runtimes".to_string(),
+                    err.to_string(),
+                );
+            }
             OperationKind::RepositoryAdd(adds) => {
                 return (
                     "Failed to add repositories".to_string(),

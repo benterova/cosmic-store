@@ -1,6 +1,8 @@
 use cosmic::widget;
 use futures::StreamExt;
-use libflatpak::{Installation, Ref, Remote, Transaction, gio::Cancellable, glib, prelude::*};
+use libflatpak::{
+    Installation, Ref, RefKind, Remote, Transaction, gio::Cancellable, glib, prelude::*,
+};
 use std::{
     cell::{Cell, RefCell},
     collections::HashMap,
@@ -8,10 +10,12 @@ use std::{
     fmt::Write,
     fs, ptr,
     rc::Rc,
-    sync::Arc,
+    sync::{Arc, atomic::Ordering},
+    time::Duration,
 };
 
-use super::{Backend, Package};
+use super::{Backend, Cancel, Package};
+use crate::storage::{Step, Usage};
 use crate::{
     AppId, AppInfo, AppUrl, AppstreamCache, Operation, OperationKind, RepositoryRemoveError,
 };
@@ -61,21 +65,9 @@ impl Flatpak {
                 }
             };
 
-            // Update appstream if not found
-            let mut update_appstream = !appstream_dir.is_dir();
-            if !update_appstream
-                && let Some(age) = remote
-                    .appstream_timestamp(None)
-                    .and_then(|x| x.path())
-                    .and_then(|x| fs::metadata(x).ok())
-                    .and_then(|x| x.modified().ok())
-                    .and_then(|x| x.elapsed().ok())
-                && age.as_secs() > 3600
-            {
-                // Update appstream if more than one hour old
-                update_appstream = true;
-            }
-
+            // Only wait for the network if there is nothing to show yet. Old metadata is refreshed later, see
+            // `is_older_than`.
+            let update_appstream = !appstream_dir.is_dir();
             if update_appstream && !remote.is_disabled() {
                 log::info!("updating appstream data for remote {:?}", remote);
                 match inst.update_appstream_sync(&remote_name, None, Cancellable::NONE) {
@@ -377,12 +369,14 @@ impl Backend for Flatpak {
     fn operation(
         &self,
         op: &Operation,
+        cancel: &Cancel,
         callback: Box<dyn FnMut(f32) + 'static>,
     ) -> Result<(), Box<dyn Error>> {
         let callback = Rc::new(RefCell::new(callback));
         let inst = self.installation()?;
         let total_ops = Rc::new(Cell::new(0));
-        let tx = Transaction::for_installation(&inst, Cancellable::NONE)?;
+        let cancellable = Cancellable::new();
+        let tx = Transaction::for_installation(&inst, Some(&cancellable))?;
         {
             let total_ops = total_ops.clone();
             tx.connect_ready(move |tx| {
@@ -391,6 +385,8 @@ impl Backend for Flatpak {
             });
         }
         let started_ops = Rc::new(Cell::new(0));
+        let cancel = cancel.clone();
+        let cancel_tx = cancellable.clone();
         tx.connect_new_operation(move |_, op, progress| {
             let current_op = started_ops.get();
             started_ops.set(current_op + 1);
@@ -402,8 +398,16 @@ impl Backend for Flatpak {
                 op.get_ref()
             );
             let callback = callback.clone();
+            let cancel = cancel.clone();
+            let cancel_tx = cancel_tx.clone();
+            // The default is one report a second
+            progress.set_update_frequency(250);
             progress.connect_changed(move |progress| {
-                log::info!(
+                if cancel.load(Ordering::Relaxed) {
+                    cancel_tx.cancel();
+                    return;
+                }
+                log::debug!(
                     "{}: {}%",
                     progress.status().unwrap_or_default(),
                     progress.progress()
@@ -414,6 +418,119 @@ impl Backend for Flatpak {
                 callback(total_progress)
             });
         });
+        if self.fill(&inst, &tx, op)? {
+            tx.run(Some(&cancellable))?;
+        }
+        self.finish(&inst, op)
+    }
+
+    fn plan(&self, op: &Operation) -> Result<Option<Vec<Step>>, Box<dyn Error>> {
+        let inst = self.installation()?;
+        let tx = Transaction::for_installation(&inst, Cancellable::NONE)?;
+        let steps = Rc::new(RefCell::new(None));
+        {
+            let steps = steps.clone();
+            let inst = inst.clone();
+            tx.connect_ready(move |tx| {
+                let list = tx
+                    .operations()
+                    .into_iter()
+                    .filter_map(|op| {
+                        let ref_ = op.get_ref()?.to_string();
+                        let replaces = Ref::parse(&ref_)
+                            .ok()
+                            .and_then(|r| installed_ref(&inst, &r))
+                            .map_or(0, |r| r.installed_size());
+                        Some(Step {
+                            ref_,
+                            download: op.download_size(),
+                            installed: op.installed_size(),
+                            replaces,
+                        })
+                    })
+                    .collect::<Vec<_>>();
+                *steps.borrow_mut() = Some(list);
+                // This was only a question: stop before anything is changed
+                false
+            });
+        }
+        if !self.fill(&inst, &tx, op)? {
+            return Ok(None);
+        }
+        let result = tx.run(Cancellable::NONE);
+        match steps.take() {
+            // `run` reports that it was aborted, as it should
+            Some(steps) => Ok(Some(steps)),
+            None => {
+                result?;
+                Ok(Some(Vec::new()))
+            }
+        }
+    }
+
+    fn usage(&self) -> Result<Option<Usage>, Box<dyn Error>> {
+        let inst = self.installation()?;
+        let unused = inst
+            .list_unused_refs(None, Cancellable::NONE)?
+            .iter()
+            .filter_map(|r| r.format_ref())
+            .collect::<Vec<_>>();
+        let mut usage = Usage::default();
+        for r in inst.list_installed_refs(Cancellable::NONE)? {
+            let (Some(name), Some(ref_)) = (r.name(), r.format_ref()) else {
+                continue;
+            };
+            if r.kind() == RefKind::App {
+                *usage.apps.entry(name.to_string()).or_default() += r.installed_size();
+            } else {
+                let is_unused = unused.contains(&ref_);
+                usage
+                    .runtimes
+                    .push((ref_.to_string(), r.installed_size(), is_unused));
+            }
+        }
+        usage.runtimes.sort_by_key(|x| std::cmp::Reverse(x.1));
+        Ok(Some(usage))
+    }
+
+    fn is_older_than(&self, age: Duration) -> bool {
+        let Ok(remotes) = self
+            .installation()
+            .and_then(|inst| inst.list_remotes(Cancellable::NONE))
+        else {
+            return false;
+        };
+        remotes.iter().filter(|x| !x.is_disabled()).any(|remote| {
+            remote
+                .appstream_timestamp(None)
+                .and_then(|x| x.path())
+                .and_then(|x| fs::metadata(x).ok())
+                .and_then(|x| x.modified().ok())
+                .and_then(|x| x.elapsed().ok())
+                .is_some_and(|x| x > age)
+        })
+    }
+}
+
+fn installed_ref(inst: &Installation, r: &Ref) -> Option<libflatpak::InstalledRef> {
+    inst.installed_ref(
+        r.kind(),
+        &r.name().unwrap_or_default(),
+        r.arch().as_deref(),
+        r.branch().as_deref(),
+        Cancellable::NONE,
+    )
+    .ok()
+}
+
+impl Flatpak {
+    /// Add what `op` asks for to `tx`. Returns `false` if there is nothing to run.
+    fn fill(
+        &self,
+        inst: &Installation,
+        tx: &Transaction,
+        op: &Operation,
+    ) -> Result<bool, Box<dyn Error>> {
         match &op.kind {
             OperationKind::Install => {
                 for info in op.infos.iter() {
@@ -475,8 +592,6 @@ impl Backend for Flatpak {
                 }
             }
             OperationKind::Uninstall { purge_data } => {
-                //TODO: deduplicate code
-                let mut app_ids_to_purge = Vec::new();
                 for info in op.infos.iter() {
                     for r_str in info.flatpak_refs.iter() {
                         let r = match Ref::parse(r_str) {
@@ -486,65 +601,26 @@ impl Backend for Flatpak {
                                 continue;
                             }
                         };
-                        match inst.installed_ref(
-                            r.kind(),
-                            &r.name().unwrap_or_default(),
-                            r.arch().as_deref(),
-                            r.branch().as_deref(),
-                            Cancellable::NONE,
-                        ) {
-                            Ok(_) => {}
-                            Err(err) => {
-                                log::info!("failed to find {} installed locally: {}", r_str, err);
-                                continue;
-                            }
-                        };
-
+                        if installed_ref(inst, &r).is_none() {
+                            log::info!("failed to find {} installed locally", r_str);
+                            continue;
+                        }
                         log::info!(
                             "uninstalling flatpak {} (purge_data: {})",
                             r_str,
                             purge_data
                         );
                         tx.add_uninstall(r_str)?;
-
-                        // If purge_data is requested, collect app IDs for later deletion
-                        if *purge_data && let Some(app_id) = r.name() {
-                            app_ids_to_purge.push(app_id.to_string());
-                        }
                     }
                 }
-
-                tx.run(Cancellable::NONE)?;
-
-                // After successful uninstall, delete user data if requested
-                if *purge_data {
-                    for app_id in app_ids_to_purge {
-                        // User data is always stored in ~/.var/app/<app-id> regardless of installation type
-                        if let Ok(home) = std::env::var("HOME") {
-                            let data_path = std::path::PathBuf::from(home)
-                                .join(".var")
-                                .join("app")
-                                .join(&app_id);
-
-                            if data_path.exists() {
-                                log::info!("Purging user data for {}: {:?}", app_id, data_path);
-                                if let Err(err) = std::fs::remove_dir_all(&data_path) {
-                                    log::warn!(
-                                        "Failed to remove user data for {}: {}",
-                                        app_id,
-                                        err
-                                    );
-                                } else {
-                                    log::info!("Successfully removed user data for {}", app_id);
-                                }
-                            } else {
-                                log::info!("No user data found for {} at {:?}", app_id, data_path);
-                            }
-                        }
-                    }
+            }
+            OperationKind::RemoveUnused => {
+                let unused = inst.list_unused_refs(None, Cancellable::NONE)?;
+                for r_str in unused.iter().filter_map(|r| r.format_ref()) {
+                    log::info!("removing unused {}", r_str);
+                    tx.add_uninstall(&r_str)?;
                 }
-
-                return Ok(());
+                return Ok(!unused.is_empty());
             }
             OperationKind::Update => {
                 //TODO: deduplicate code
@@ -572,7 +648,7 @@ impl Backend for Flatpak {
                                     unsafe {
                                         // Subpaths is NULL for installing complete ref
                                         let subpaths = ptr::null_mut();
-                                        let mut previous_ids = [id.as_ptr(), ptr::null()];                                        
+                                        let mut previous_ids = [id.as_ptr(), ptr::null()];
                                         let mut error: *mut libflatpak::glib::ffi::GError =
                                             ptr::null_mut();
                                         //TODO: wrap in libflatpak crate
@@ -617,17 +693,7 @@ impl Backend for Flatpak {
                     }
                 }
             }
-            OperationKind::RepositoryAdd(adds) => {
-                drop(tx);
-                let mut remotes = Vec::with_capacity(adds.len());
-                for add in adds.iter() {
-                    remotes.push(Remote::from_file(&add.id, &glib::Bytes::from(&add.data))?);
-                }
-                for remote in remotes {
-                    inst.add_remote(&remote, true, Cancellable::NONE)?;
-                }
-                return Ok(());
-            }
+            OperationKind::RepositoryAdd(_) => return Ok(false),
             OperationKind::RepositoryRemove(rms, force) => {
                 let mut installed = Vec::new();
                 for r in inst.list_installed_refs(Cancellable::NONE)? {
@@ -656,17 +722,50 @@ impl Backend for Flatpak {
                     }
                     .into());
                 }
-                if *force {
-                    tx.run(Cancellable::NONE)?;
+                return Ok(*force);
+            }
+        }
+        Ok(true)
+    }
+
+    /// What is left to do once the transaction is through
+    fn finish(&self, inst: &Installation, op: &Operation) -> Result<(), Box<dyn Error>> {
+        match &op.kind {
+            OperationKind::Uninstall { purge_data: true } => {
+                // User data is always stored in ~/.var/app/<app-id> regardless of installation type
+                let Some(home) = std::env::var_os("HOME") else {
+                    return Ok(());
+                };
+                let data = std::path::Path::new(&home).join(".var/app");
+                for r_str in op.infos.iter().flat_map(|info| info.flatpak_refs.iter()) {
+                    let Some(id) = Ref::parse(r_str).ok().and_then(|r| r.name()) else {
+                        continue;
+                    };
+                    let path = data.join(id.as_str());
+                    if path.is_dir() {
+                        log::info!("removing user data {:?}", path);
+                        if let Err(err) = fs::remove_dir_all(&path) {
+                            log::warn!("failed to remove user data {:?}: {}", path, err);
+                        }
+                    }
                 }
-                drop(tx);
+            }
+            OperationKind::RepositoryAdd(adds) => {
+                let mut remotes = Vec::with_capacity(adds.len());
+                for add in adds.iter() {
+                    remotes.push(Remote::from_file(&add.id, &glib::Bytes::from(&add.data))?);
+                }
+                for remote in remotes {
+                    inst.add_remote(&remote, true, Cancellable::NONE)?;
+                }
+            }
+            OperationKind::RepositoryRemove(rms, _) => {
                 for rm in rms.iter() {
                     inst.remove_remote(&rm.id, Cancellable::NONE)?;
                 }
-                return Ok(());
             }
+            _ => {}
         }
-        tx.run(Cancellable::NONE)?;
         Ok(())
     }
 }

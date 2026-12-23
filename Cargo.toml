@@ -42,7 +42,7 @@ bitcode = { version = "0.6", features = ["serde"] }
 dirs = "7.0.0"
 zstd = "0.14.3"
 # flatpak feature
-libflatpak = { version = "0.7", optional = true }
+libflatpak = { version = "0.7", features = ["v1_1_2"], optional = true }
 # logind feature (for inhibiting suspend/restart/shutdown)
 cosmic-login1-zbus = { git = "https://github.com/pop-os/dbus-settings-bindings", optional = true }
 zbus = { version = "6", optional = true }

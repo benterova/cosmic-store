@@ -413,6 +413,7 @@ impl Backend for Packagekit {
     fn operation(
         &self,
         op: &Operation,
+        _cancel: &super::Cancel,
         mut f: Box<dyn FnMut(f32) + 'static>,
     ) -> Result<(), Box<dyn Error>> {
         let mut package_names = Vec::new();

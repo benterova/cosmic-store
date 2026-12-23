@@ -124,6 +124,7 @@ impl Backend for Pkgar {
     fn operation(
         &self,
         _op: &Operation,
+        _cancel: &super::Cancel,
         _f: Box<dyn FnMut(f32) + 'static>,
     ) -> Result<(), Box<dyn Error>> {
         Err("Pkgar::operation not implemented".into())

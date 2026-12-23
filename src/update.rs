@@ -7,7 +7,7 @@ use std::process;
 use std::time::Instant;
 
 use cosmic::{
-    action,
+    Application, action,
     app::Task,
     iced::{
         Size,
@@ -24,7 +24,6 @@ use cosmic_panel_config::CosmicPanelConfig;
 use rayon::slice::ParallelSliceMut;
 
 use crate::backend::BackendName;
-use crate::explore::ExplorePage;
 use crate::nav::NavPage;
 use crate::operation::{Operation, OperationKind, RepositoryAdd};
 use crate::search::{apply_icons_to_results, preserve_icons_from};
@@ -94,8 +93,91 @@ impl App {
             Message::BackendUpdateFinished => {
                 self.fetching_backends = false;
                 self.repos_changing.clear();
+                if !std::mem::replace(&mut self.refreshed, true) {
+                    return self.refresh_if_old();
+                }
             }
 
+            Message::Back => return self.back(),
+            Message::CancelOperation(id) => {
+                if let Some(cancel) = self.cancels.get(&id) {
+                    cancel.store(true, std::sync::atomic::Ordering::Relaxed);
+                }
+            }
+            Message::Planned(id, cost) => {
+                if let Some(selected) = &mut self.selected_opt
+                    && selected.id == id
+                {
+                    selected.cost = Some(cost);
+                }
+            }
+            Message::RefreshIfOld => {
+                log::info!("metadata is old, fetching it again");
+                return self.update_backends(true);
+            }
+            Message::RemoveUnused => {
+                for (backend_name, usage) in &self.usage {
+                    if usage.unused() > 0 {
+                        let operation = Operation {
+                            kind: OperationKind::RemoveUnused,
+                            backend_name: *backend_name,
+                            package_ids: Vec::new(),
+                            infos: Vec::new(),
+                        };
+                        return self.handle_update(Message::OperationStart(operation));
+                    }
+                }
+            }
+            Message::OperationStart(operation) => self.operation(operation),
+            Message::ScreenshotOpen(i) => {
+                if let Some(selected) = &mut self.selected_opt {
+                    selected.screenshot_shown = i;
+                    selected.screenshot_gallery = true;
+                    return self.load_full_screenshot();
+                }
+            }
+            Message::ScreenshotFull(i, url, width, height, rgba) => {
+                if let Some(selected) = &mut self.selected_opt
+                    && selected.screenshot_gallery
+                    && selected.screenshot_shown == i
+                    && selected
+                        .info
+                        .screenshots
+                        .get(i)
+                        .is_some_and(|x| x.url == url)
+                {
+                    selected.screenshot_full =
+                        Some((i, widget::image::Handle::from_rgba(width, height, rgba)));
+                }
+            }
+            Message::SelectNavPage(nav_page) => {
+                let id = self
+                    .nav_model
+                    .iter()
+                    .find(|id| self.nav_model.data::<NavPage>(*id) == Some(&nav_page));
+                if let Some(id) = id {
+                    self.search_input.clear();
+                    let select = self.on_nav_select(id);
+                    return if nav_page == NavPage::Installed {
+                        Task::batch([select, self.load_usage()])
+                    } else {
+                        select
+                    };
+                }
+            }
+            Message::ShowMore(show_more) => self.show_more = show_more,
+            Message::TabletMode(config) => {
+                if self.tablet != config.tablet_mode {
+                    self.tablet = config.tablet_mode;
+                    self.core.window.show_headerbar = !self.tablet;
+                    return self.explore_results_all();
+                }
+            }
+            Message::Usage(backend_name, usage, data_sizes) => {
+                self.usage.insert(backend_name, usage);
+                self.data_sizes.extend(data_sizes);
+                self.space = self.free_space();
+            }
             Message::CategoryResults(categories, mut results) => {
                 if let Some(start) = self.category_load_start.take() {
                     log::info!(
@@ -179,7 +261,7 @@ impl App {
             Message::AllExploreResults(mut all_results, cached) => {
                 self.explore_results_handle = None;
                 let mut tasks = Vec::new();
-                for &explore_page in ExplorePage::all() {
+                for &explore_page in self.explore_pages() {
                     if let Some(mut results) = all_results.remove(&explore_page) {
                         if let Some(old_results) = self.explore_results.get(&explore_page) {
                             preserve_icons_from(old_results, &mut results);
@@ -348,7 +430,11 @@ impl App {
             Message::InstalledResults(installed_results) => {
                 self.installed_results = Some(installed_results);
                 // Load icons in background
-                return self.load_installed_icons();
+                let icons = self.load_installed_icons();
+                if self.tablet && self.nav_page() == NavPage::Installed {
+                    return Task::batch([icons, self.load_usage()]);
+                }
+                return icons;
             }
             Message::InstalledIconsLoaded(icons) => {
                 if let Some(results) = &mut self.installed_results {
@@ -444,6 +530,8 @@ impl App {
             }
             Message::PendingComplete(id) => {
                 log::debug!("pending complete {id}");
+                self.cancels.remove(&id);
+                self.space = self.free_space();
                 if let Some((op, _)) = self.pending_operations.remove(&id) {
                     for (package_id, info) in op.package_ids.iter().zip(op.infos.iter()) {
                         self.waiting_installed.push((
@@ -489,10 +577,17 @@ impl App {
             }
             Message::PendingError(id, err) => {
                 log::warn!("operation {id} failed: {err}");
+                let cancelled = self
+                    .cancels
+                    .remove(&id)
+                    .is_some_and(|x| x.load(std::sync::atomic::Ordering::Relaxed));
                 if let Some((op, progress)) = self.pending_operations.remove(&id) {
-                    self.failed_operations.insert(id, (op, progress, err));
-                    self.dialog_pages.push_back(DialogPage::FailedOperation(id));
+                    if !cancelled {
+                        self.failed_operations.insert(id, (op, progress, err));
+                        self.dialog_pages.push_back(DialogPage::FailedOperation(id));
+                    }
                 }
+                self.space = self.free_space();
 
                 let mut tasks = Vec::with_capacity(self.backends.len() * 2 + 1);
 
@@ -837,7 +932,15 @@ impl App {
                     let (display_w, display_h) = self
                         .size
                         .get()
-                        .map(|size| (size.width as u32, size.height as u32))
+                        .map(|size| {
+                            // The strip of the tablet layout needs small pictures only
+                            let height = if self.tablet {
+                                crate::tablet::STRIP_HEIGHT
+                            } else {
+                                size.height
+                            };
+                            (size.width as u32, height as u32)
+                        })
                         .unwrap_or((1920, 1080));
                     return Task::perform(
                         async move {
@@ -886,6 +989,7 @@ impl App {
                             selected.screenshot_shown.checked_sub(1).unwrap_or(len - 1);
                     }
                 }
+                return self.load_full_screenshot();
             }
             Message::ScreenshotGalleryNext => {
                 if let Some(selected) = &mut self.selected_opt {
@@ -894,6 +998,7 @@ impl App {
                         selected.screenshot_shown = (selected.screenshot_shown + 1) % len;
                     }
                 }
+                return self.load_full_screenshot();
             }
             Message::ToggleUninstallPurgeData(value) => {
                 self.uninstall_purge_data = value;

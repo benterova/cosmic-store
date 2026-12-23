@@ -50,6 +50,12 @@ impl IconCache {
     }
 
     pub fn get(&mut self, name: &'static str, size: u16) -> icon::Handle {
+        // The bundled icons are vector graphics and fit any size
+        if let Some(bundled) = self.cache.get(&IconCacheKey { name, size: 16 })
+            && name.starts_with("store-")
+        {
+            return bundled.clone();
+        }
         self.cache
             .entry(IconCacheKey { name, size })
             .or_insert_with(|| icon::from_name(name).size(size).handle())
