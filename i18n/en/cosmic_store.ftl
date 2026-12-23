@@ -1,4 +1,4 @@
-app-name = COSMIC Store
+app-name = Store
 comment = Application store for the COSMIC desktop
 keywords = App;Package;Program;Software;Store;Shop;Repository;Source;Install;Uninstall;Add;Remove;Update;Upgrade;Flatpak;
 back = Back

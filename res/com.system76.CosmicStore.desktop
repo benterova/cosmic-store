@@ -1,5 +1,5 @@
 [Desktop Entry]
-Name=COSMIC Store
+Name=Store
 Comment=Application store for the COSMIC desktop
 Exec=cosmic-store %u
 Terminal=false
