@@ -484,9 +484,14 @@ impl Backend for Flatpak {
                 *usage.apps.entry(name.to_string()).or_default() += r.installed_size();
             } else {
                 let is_unused = unused.contains(&ref_);
-                usage
-                    .runtimes
-                    .push((ref_.to_string(), r.installed_size(), is_unused));
+                // Flatpak reports the size of all languages, but only has some of them
+                let size = match r.deploy_dir() {
+                    Some(dir) if name.ends_with(".Locale") => {
+                        crate::storage::directory_size(std::path::Path::new(dir.as_str()))
+                    }
+                    _ => r.installed_size(),
+                };
+                usage.runtimes.push((ref_.to_string(), size, is_unused));
             }
         }
         usage.runtimes.sort_by_key(|x| std::cmp::Reverse(x.1));

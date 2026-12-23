@@ -117,7 +117,7 @@ enum Look {
 fn button_class(look: Look) -> theme::Button {
     let style = move |theme: &cosmic::Theme, pressed: bool, hovered: bool| {
         let cosmic = theme.cosmic();
-        let component = &cosmic.primary(false).component;
+        let component = &cosmic.background(false).component;
         let radius = match look {
             Look::Card => cosmic.radius_m(),
             Look::Pill(_) => cosmic.radius_xl(),
