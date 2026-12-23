@@ -58,6 +58,105 @@ pub struct AppstreamCache {
     pub addons: HashMap<AppId, Vec<AppId>>,
 }
 
+/// Splits an AppStream collection into the texts of its components, without a tree of the whole document.
+struct ComponentReader<R> {
+    reader: R,
+    buffer: Vec<u8>,
+    /// The `components` element without its children
+    root: xmltree::Element,
+    at_end: bool,
+}
+
+impl<R: Read> ComponentReader<R> {
+    fn new(reader: R) -> Result<Self, Box<dyn Error>> {
+        let mut this = Self {
+            reader,
+            buffer: Vec::new(),
+            root: xmltree::Element::new("components"),
+            at_end: false,
+        };
+        loop {
+            // Everything before the first component is the declaration and the opening root element
+            if let Some(start) = find_component(&this.buffer) {
+                let mut head = this.buffer[..start].to_vec();
+                head.extend_from_slice(b"</components>");
+                this.root = xmltree::Element::parse(head.as_slice())?;
+                this.buffer.drain(..start);
+                return Ok(this);
+            }
+            if !this.fill()? {
+                // No components at all
+                this.root = xmltree::Element::parse(this.buffer.as_slice())?;
+                this.buffer.clear();
+                return Ok(this);
+            }
+        }
+    }
+
+    /// Read some more. Returns `false` at the end.
+    fn fill(&mut self) -> std::io::Result<bool> {
+        if self.at_end {
+            return Ok(false);
+        }
+        let old = self.buffer.len();
+        self.buffer.resize(old + 256 * 1024, 0);
+        let count = self.reader.read(&mut self.buffer[old..])?;
+        self.buffer.truncate(old + count);
+        self.at_end = count == 0;
+        Ok(count > 0)
+    }
+
+    fn next_batch(&mut self, count: usize) -> std::io::Result<Vec<Vec<u8>>> {
+        const END: &[u8] = b"</component>";
+        let mut batch = Vec::with_capacity(count);
+        let mut position = 0;
+        // Do not look again at what was searched already
+        let mut searched = 0;
+        while batch.len() < count {
+            let end = find(&self.buffer[searched..], END).map(|x| searched + x + END.len());
+            if let Some(end) = end {
+                if let Some(start) = find_component(&self.buffer[position..end]) {
+                    batch.push(self.buffer[position + start..end].to_vec());
+                }
+                position = end;
+                searched = end;
+            } else {
+                searched = self.buffer.len().saturating_sub(END.len()).max(position);
+                if !self.fill()? {
+                    break;
+                }
+            }
+        }
+        self.buffer.drain(..position);
+        Ok(batch)
+    }
+}
+
+fn find(text: &[u8], pattern: &[u8]) -> Option<usize> {
+    let mut start = 0;
+    while let Some(x) = text[start..].iter().position(|x| *x == pattern[0]) {
+        if text[start + x..].starts_with(pattern) {
+            return Some(start + x);
+        }
+        start += x + 1;
+    }
+    None
+}
+
+/// Start of a `<component>` element, not of `<components>`
+fn find_component(text: &[u8]) -> Option<usize> {
+    const START: &[u8] = b"<component";
+    let mut from = 0;
+    while let Some(x) = find(&text[from..], START) {
+        match text.get(from + x + START.len()) {
+            Some(b's') => from += x + START.len(),
+            Some(_) => return Some(from + x),
+            None => return None,
+        }
+    }
+    None
+}
+
 impl AppstreamCache {
     /// Get cache for specified appstream data sources
     pub fn new(
@@ -196,7 +295,7 @@ impl AppstreamCache {
 
     /// Versioned filename of cache
     fn cache_filename() -> &'static str {
-        "appstream_cache-v3.bitcode-v0-6"
+        "appstream_cache-v4.bitcode-v0-6"
     }
 
     /// Remove all files from cache not matching filename
@@ -584,24 +683,30 @@ impl AppstreamCache {
     ) -> Result<(Option<String>, Vec<(AppId, Arc<AppInfo>)>, Vec<Component>), Box<dyn Error>> {
         let start = Instant::now();
         let path = path.as_ref();
-        //TODO: just running this and not saving the results makes a huge memory leak!
-        let xml_start = Instant::now();
-        let e = xmltree::Element::parse(reader)?;
-        let xml_duration = xml_start.elapsed();
-        log::debug!("parsed XML document from {:?} in {:?}", path, xml_duration);
-        let _version = e
+        let mut reader = ComponentReader::new(reader)?;
+        let _version = reader
+            .root
             .attributes
             .get("version")
             .ok_or_else(|| ParseError::missing_attribute("version", "collection"))?;
-        let origin_opt = e.attributes.get("origin");
-        let _arch_opt = e.attributes.get("architecture");
+        let origin_opt = reader.root.attributes.get("origin").cloned();
         let addons = Mutex::new(Vec::new());
-        let infos: Vec<_> = e
-            .children
-            .par_iter()
-            .filter_map(|node| {
-                if let xmltree::XMLNode::Element(e) = node
-                    && &*e.name == "component"
+        let mut infos = Vec::new();
+        // A tree of the whole document takes almost a gigabyte for Flathub, so only a few components exist at a time.
+        loop {
+            let batch = reader.next_batch(256)?;
+            if batch.is_empty() {
+                break;
+            }
+            infos.par_extend(batch.par_iter().filter_map(|text| {
+                let e = match xmltree::Element::parse(text.as_slice()) {
+                    Ok(ok) => ok,
+                    Err(err) => {
+                        log::error!("failed to parse a component in {:?}: {}", path, err);
+                        return None;
+                    }
+                };
+                let e = &e;
                 {
                     match Component::try_from(e) {
                         Ok(component) => {
@@ -625,7 +730,7 @@ impl AppstreamCache {
                                 Arc::new(AppInfo::new(
                                     &self.source_id,
                                     &self.source_name,
-                                    origin_opt.map(|x| x.as_str()),
+                                    origin_opt.as_deref(),
                                     component,
                                     &self.locale,
                                     monthly_downloads,
@@ -644,8 +749,8 @@ impl AppstreamCache {
                     }
                 }
                 None
-            })
-            .collect();
+            }));
+        }
         let duration = start.elapsed();
         log::info!(
             "loaded {} items from {:?} in {:?}",
@@ -653,7 +758,7 @@ impl AppstreamCache {
             path,
             duration
         );
-        Ok((origin_opt.cloned(), infos, addons.into_inner().unwrap()))
+        Ok((origin_opt, infos, addons.into_inner().unwrap()))
     }
 
     fn parse_yaml<P: AsRef<Path>, R: Read>(
@@ -1097,5 +1202,52 @@ impl AppstreamCache {
             duration
         );
         Ok((origin_opt, infos, Vec::new()))
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    /// Hands out a few bytes at a time, as a decompressor may do
+    struct Slow<'a>(&'a [u8]);
+
+    impl Read for Slow<'_> {
+        fn read(&mut self, buf: &mut [u8]) -> std::io::Result<usize> {
+            let count = self.0.len().min(7).min(buf.len());
+            buf[..count].copy_from_slice(&self.0[..count]);
+            self.0 = &self.0[count..];
+            Ok(count)
+        }
+    }
+
+    #[test]
+    fn splits_components() {
+        let text = br#"<?xml version="1.0"?>
+<components version="0.8" origin="flatpak">
+  <component type="addon"><id>a</id></component><component type="desktop-application">
+  <id>b</id></component>
+  <component><id>c</id></component>
+</components>"#;
+        let mut reader = ComponentReader::new(Slow(text)).unwrap();
+        assert_eq!(reader.root.attributes["origin"], "flatpak");
+        let mut ids = Vec::new();
+        for expected in [2, 1, 0] {
+            let batch = reader.next_batch(2).unwrap();
+            assert_eq!(batch.len(), expected);
+            for text in batch {
+                let e = xmltree::Element::parse(text.as_slice()).unwrap();
+                ids.push(e.get_child("id").unwrap().get_text().unwrap().to_string());
+            }
+        }
+        assert_eq!(ids, ["a", "b", "c"]);
+    }
+
+    #[test]
+    fn accepts_an_empty_collection() {
+        let text = br#"<components version="0.8"></components>"#;
+        let mut reader = ComponentReader::new(Slow(text)).unwrap();
+        assert_eq!(reader.root.attributes["version"], "0.8");
+        assert!(reader.next_batch(2).unwrap().is_empty());
     }
 }

@@ -95,6 +95,9 @@ fn convert_markup(markup: &str) -> Result<String, Box<dyn Error>> {
     Ok(s)
 }
 
+/// Flathub offers screenshots with this width
+const SCREENSHOT_WIDTH: u32 = 1200;
+
 // Replaced Icon due to skip_field not supported in bitcode
 #[derive(Clone, Debug, Hash, Eq, PartialEq, bitcode::Decode, bitcode::Encode)]
 pub enum AppIcon {
@@ -289,8 +292,11 @@ impl AppInfo {
         let releases = component
             .releases
             .into_iter()
-            .map(|release| {
-                let description = release.description.as_ref().and_then(|x| {
+            // Nobody reads the notes of old versions, and those of all applications take a lot of memory
+            .take(3)
+            .enumerate()
+            .map(|(i, release)| {
+                let description = release.description.as_ref().filter(|_| i == 0).and_then(|x| {
                     match convert_markup(get_markup_translatable(x, locale)) {
                         Ok(ok) => Some(ok),
                         Err(err) => {
@@ -316,19 +322,27 @@ impl AppInfo {
             .collect();
         let mut screenshots = Vec::new();
         for screenshot in component.screenshots.into_iter() {
-            //TODO: better handle multiple images per screenshot
-            for image in screenshot.images.into_iter() {
-                if matches!(image.kind, ImageKind::Source) {
-                    screenshots.push(AppScreenshot {
-                        caption: screenshot
-                            .caption
-                            .as_ref()
-                            .map_or("", |x| get_translatable(x, locale))
-                            .to_string(),
-                        url: image.url.into(),
-                    });
-                    break;
-                }
+            // The smallest picture that is sharp enough, because the originals often have several megabytes
+            let image = screenshot
+                .images
+                .iter()
+                .filter(|x| x.width.is_some_and(|x| x >= SCREENSHOT_WIDTH))
+                .min_by_key(|x| x.width)
+                .or_else(|| {
+                    screenshot
+                        .images
+                        .iter()
+                        .find(|x| matches!(x.kind, ImageKind::Source))
+                });
+            if let Some(image) = image {
+                screenshots.push(AppScreenshot {
+                    caption: screenshot
+                        .caption
+                        .as_ref()
+                        .map_or("", |x| get_translatable(x, locale))
+                        .to_string(),
+                    url: image.url.to_string(),
+                });
             }
         }
         let urls = component
