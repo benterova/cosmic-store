@@ -487,9 +487,6 @@ pub struct App {
     pub config_handler: Option<cosmic_config::Config>,
     pub config: Config,
     pub mode: Mode,
-    /// Shared zbus session connection.
-    #[cfg(feature = "dbus")]
-    pub zbus_session_conn: Option<zbus::Connection>,
     /// Use as an input for cosmic_launch::spawn.
     #[cfg(feature = "desktop")]
     pub gpus: Option<Arc<[cosmic_launch::gpu::Descriptor]>>,
@@ -566,12 +563,6 @@ pub struct App {
 impl App {
     #[cfg(feature = "desktop")]
     fn open_desktop_id(&self, desktop_id: String) {
-        #[cfg(feature = "desktop-systemd")]
-        let Some(conn) = self.zbus_session_conn.clone() else {
-            log::error!("no dbus session connection");
-            return;
-        };
-
         let gpus = self.gpus.clone();
         tokio::task::spawn_blocking(move || {
             let locales = fde::get_languages_from_env();
@@ -594,7 +585,7 @@ impl App {
                     );
 
                     #[cfg(feature = "desktop-systemd")]
-                    {
+                    if let Some(conn) = session_bus().await {
                         _ = cosmic_launch::spawn(
                             &conn,
                             &exec,
@@ -2278,6 +2269,18 @@ impl App {
     }
 }
 
+/// The connection to the session bus, made when it is needed first
+#[cfg(feature = "desktop-systemd")]
+pub async fn session_bus() -> Option<zbus::Connection> {
+    static CONNECTION: tokio::sync::OnceCell<zbus::Connection> = tokio::sync::OnceCell::const_new();
+    CONNECTION
+        .get_or_try_init(zbus::Connection::session)
+        .await
+        .inspect_err(|err| log::error!("no dbus session connection: {}", err))
+        .ok()
+        .cloned()
+}
+
 /// Implement [`Application`] to integrate with COSMIC.
 impl Application for App {
     /// Multithreaded async executor to use with the app.
@@ -2302,27 +2305,20 @@ impl Application for App {
 
     /// Creates the application, and optionally emits command on initialize.
     fn init(core: Core, flags: Self::Flags) -> (Self, Task<Self::Message>) {
+        let tablet = tablet::CompositorConfig::load().tablet_mode;
+
         #[cfg(all(feature = "dbus", feature = "desktop"))]
-        let (zbus_session_conn, gpus) = futures::executor::block_on(async {
-            // Initialize dbus connections for shared reuse.
-            let (session, system) =
-                futures::future::join(zbus::Connection::session(), zbus::Connection::system())
-                    .await;
-
-            // Get a list of available GPUs.
-            let mut gpus: Option<Arc<[cosmic_launch::gpu::Descriptor]>> = None;
-            if let Ok(conn) = system.as_ref() {
-                gpus = cosmic_launch::gpu::enumerate(conn)
-                    .await
-                    .map(|iter| Arc::from(iter.collect::<Vec<_>>()));
-            }
-
-            (session.ok(), gpus)
-        });
-
-        #[cfg(all(feature = "dbus", not(feature = "desktop")))]
-        let zbus_session_conn =
-            futures::executor::block_on(async { zbus::Connection::session().await.ok() });
+        let gpus = if tablet {
+            // There is only one, so do not let the first frame wait for the list
+            None
+        } else {
+            futures::executor::block_on(async {
+                // Get a list of available GPUs.
+                let conn = zbus::Connection::system().await.ok()?;
+                let gpus = cosmic_launch::gpu::enumerate(&conn).await?;
+                Some(Arc::from(gpus.collect::<Vec<_>>()))
+            })
+        };
 
         let locale = sys_locale::get_locale().unwrap_or_else(|| {
             log::warn!("failed to get system locale, falling back to en-US");
@@ -2359,8 +2355,7 @@ impl Application for App {
             config: flags.config,
             mode: flags.mode,
             locale,
-            #[cfg(feature = "dbus")]
-            zbus_session_conn,
+
             #[cfg(feature = "desktop")]
             gpus,
             app_themes,
@@ -2408,7 +2403,7 @@ impl Application for App {
             updates_checked: None,
             update_apps_in_progress: false,
             uninstall_purge_data: false,
-            tablet: tablet::CompositorConfig::load().tablet_mode,
+            tablet,
             show_more: false,
             space: None,
             usage: BTreeMap::new(),

@@ -1341,15 +1341,9 @@ impl App {
                         String::from(panel_exec),
                     );
 
-                    #[cfg(feature = "desktop-systemd")]
-                    let Some(conn) = self.zbus_session_conn.clone() else {
-                        log::error!("no dbus session connection");
-                        return Task::none();
-                    };
-
                     tokio::task::spawn(async move {
                         #[cfg(feature = "desktop-systemd")]
-                        {
+                        if let Some(conn) = crate::session_bus().await {
                             _ = cosmic_launch::spawn(
                                 &conn,
                                 &exec,
