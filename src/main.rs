@@ -109,6 +109,8 @@ pub const ICON_SIZE_PACKAGE: u16 = 64;
 pub const ICON_SIZE_DETAILS: u16 = 128;
 pub const MAX_GRID_WIDTH: f32 = 1600.0;
 pub const MAX_RESULTS: usize = 100;
+/// Fits into a third of a tablet in landscape
+const MIN_SIZE: Size = Size::new(360.0, 300.0);
 /// Icons in each section of the start page that are there from the first frame on
 const MAX_START_ICONS: usize = 12;
 /// A search starts when no key was pressed for this long
@@ -164,7 +166,11 @@ fn main() -> Result<(), Box<dyn std::error::Error>> {
 
     let mut settings = Settings::default();
     settings = settings.theme(config.app_theme.theme());
-    settings = settings.size_limits(Limits::NONE.min_width(420.0).min_height(300.0));
+    settings = settings.size_limits(
+        Limits::NONE
+            .min_width(MIN_SIZE.width)
+            .min_height(MIN_SIZE.height),
+    );
     settings = settings.exit_on_close(false);
     // Only arcs and other meshes need it, and it costs a second, fourfold buffer of the whole window. The store draws
     // no meshes, so use `indeterminate_linear` instead of `indeterminate_circular`.
@@ -2488,7 +2494,7 @@ impl Application for App {
         if self.core.main_window_id().is_none() {
             // Create window if required
             let (window_id, task) = window::open(window::Settings {
-                min_size: Some(Size::new(420.0, 300.0)),
+                min_size: Some(MIN_SIZE),
                 decorations: false,
                 exit_on_close_request: false,
                 ..Default::default()
@@ -2706,16 +2712,22 @@ impl Application for App {
 
                 // Only show data deletion option for Flatpak apps
                 if is_flatpak {
-                    dialog = dialog.control(
-                        widget::checkbox(self.uninstall_purge_data)
-                            .label(match self.data_sizes.get(id.normalized()) {
-                                Some(&size) if size > 0 => {
-                                    fl!("delete-app-data-size", size = storage::format_size(size))
-                                }
-                                _ => fl!("delete-app-data"),
-                            })
-                            .on_toggle(Message::ToggleUninstallPurgeData),
-                    );
+                    let checkbox = widget::checkbox(self.uninstall_purge_data)
+                        .label(match self.data_sizes.get(id.normalized()) {
+                            Some(&size) if size > 0 => {
+                                fl!("delete-app-data-size", size = storage::format_size(size))
+                            }
+                            _ => fl!("delete-app-data"),
+                        })
+                        .on_toggle(Message::ToggleUninstallPurgeData);
+                    dialog = dialog.control(if self.tablet {
+                        tablet::touch_row(
+                            checkbox,
+                            Message::ToggleUninstallPurgeData(!self.uninstall_purge_data),
+                        )
+                    } else {
+                        checkbox.into()
+                    });
                 }
 
                 dialog

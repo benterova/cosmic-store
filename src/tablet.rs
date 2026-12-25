@@ -50,6 +50,10 @@ const GAP: u16 = 12;
 const MARGIN: u16 = 24;
 /// Pages wider than this place details next to the description
 const WIDE: f32 = 1000.0;
+/// Pages below this width, as in a split screen, put less next to each other
+const NARROW: f32 = 520.0;
+/// Pages below this height, as in a split screen, have smaller screenshots
+const LOW: f32 = 520.0;
 /// Results on one page. More would be slow to lay out, and nobody scrolls that far.
 pub const MAX_CARDS: usize = 60;
 /// More columns than the start page has on this screen
@@ -275,6 +279,19 @@ fn action_button<'a>(
         .into()
 }
 
+/// A small control in a row that can be touched everywhere
+pub fn touch_row<'a>(
+    control: impl Into<Element<'a, Message>>,
+    message: Message,
+) -> Element<'a, Message> {
+    widget::container(control)
+        .width(Length::Fill)
+        .center_y(TOUCH)
+        .apply(widget::mouse_area)
+        .on_press(message)
+        .into()
+}
+
 fn icon_button<'a>(name: &'static str, message: Message) -> Element<'a, Message> {
     symbol(name, 20)
         .apply(widget::container)
@@ -363,6 +380,19 @@ impl App {
             .active_data::<NavPage>()
             .copied()
             .unwrap_or_default()
+    }
+
+    fn is_narrow(&self) -> bool {
+        self.size.get().is_some_and(|x| x.width < NARROW)
+    }
+
+    /// Height of the screenshots on the page of an application, so that a whole one is visible
+    fn strip_height(&self) -> f32 {
+        if self.size.get().is_some_and(|x| x.height < LOW) {
+            STRIP_HEIGHT * 0.6
+        } else {
+            STRIP_HEIGHT
+        }
     }
 
     pub fn free_space(&self) -> Option<Space> {
@@ -716,19 +746,29 @@ impl App {
             ),
         ];
         let wide = size.width >= WIDE;
+        let narrow = size.width < NARROW;
         let tabs = tabs.into_iter().map(|(page, icon, title)| {
-            widget::row::with_capacity(2)
-                .push(symbol(icon, 20))
-                .push(widget::text::heading(title))
-                .spacing(8)
-                .align_y(Alignment::Center)
-                .apply(widget::container)
+            let label: Element<_> = if narrow {
+                widget::column::with_capacity(2)
+                    .push(symbol(icon, 20))
+                    .push(lines(widget::text::caption(title), 1))
+                    .align_x(Alignment::Center)
+                    .into()
+            } else {
+                widget::row::with_capacity(2)
+                    .push(symbol(icon, 20))
+                    .push(widget::text::heading(title))
+                    .spacing(8)
+                    .align_y(Alignment::Center)
+                    .into()
+            };
+            widget::container(label)
                 .center_y(Length::Fill)
                 .apply(|x| if wide { x } else { x.center_x(Length::Fill) })
                 .apply(widget::button::custom)
                 .height(TOUCH)
                 .width(if wide { Length::Shrink } else { Length::Fill })
-                .padding([0, 18])
+                .padding([0, if narrow { 6 } else { 18 }])
                 .class(button_class(if current == Some(page) {
                     Look::Pill(true)
                 } else {
@@ -1001,23 +1041,23 @@ impl App {
                 .center_y(TOUCH)
                 .into();
         }
-        let mut row = widget::row::with_capacity(3).spacing(GAP);
+        let mut buttons = Vec::with_capacity(3);
         if self.is_installed(backend_name, id, info) {
             if let Some(desktop_id) = info.desktop_ids.first() {
-                row = row.push(action_button(
+                buttons.push(action_button(
                     fl!("open"),
                     theme::Button::Suggested,
                     Some(Message::OpenDesktopId(desktop_id.clone())),
                 ));
             }
             if self.update_of(backend_name, id) {
-                row = row.push(action_button(
+                buttons.push(action_button(
                     fl!("update"),
                     theme::Button::Standard,
                     Some(start(OperationKind::Update)),
                 ));
             }
-            row = row.push(action_button(
+            buttons.push(action_button(
                 fl!("uninstall"),
                 theme::Button::Standard,
                 Some(Message::DialogPage(DialogPage::Uninstall(
@@ -1031,13 +1071,17 @@ impl App {
                 (Some(Some(cost)), Some(space)) => cost.verdict(space.free) != Verdict::TooLarge,
                 _ => true,
             };
-            row = row.push(action_button(
+            buttons.push(action_button(
                 fl!("install"),
                 theme::Button::Suggested,
                 fits.then(|| start(OperationKind::Install)),
             ));
         }
-        row.into()
+        if self.is_narrow() {
+            widget::flex_row(buttons).spacing(GAP).into()
+        } else {
+            widget::row::with_children(buttons).spacing(GAP).into()
+        }
     }
 
     /// What the application costs, or takes already
@@ -1110,6 +1154,8 @@ impl App {
 
     fn app_page<'a>(&'a self, selected: &'a Selected, width: f32) -> Element<'a, Message> {
         let info = &selected.info;
+        let narrow = self.is_narrow();
+        let strip_height = self.strip_height();
         let mut column = widget::column::with_capacity(8).spacing(24);
 
         let mut title = widget::column::with_capacity(4)
@@ -1122,9 +1168,12 @@ impl App {
         title = title.push(widget::text::body(&info.summary));
         column = column.push(
             widget::row::with_capacity(2)
-                .push(picture(selected.icon_opt.as_ref(), 112))
+                .push(picture(
+                    selected.icon_opt.as_ref(),
+                    if narrow { 80 } else { 112 },
+                ))
                 .push(title)
-                .spacing(24)
+                .spacing(if narrow { 16 } else { 24 })
                 .align_y(Alignment::Center),
         );
         column = column.push(
@@ -1138,7 +1187,7 @@ impl App {
             let strip = info.screenshots.iter().enumerate().map(|(i, _)| {
                 match selected.screenshot_images.get(&i) {
                     Some(image) => widget::image(image.clone())
-                        .height(STRIP_HEIGHT)
+                        .height(strip_height)
                         .content_fit(ContentFit::Contain)
                         .border_radius([8.0; 4])
                         .apply(widget::button::custom)
@@ -1148,7 +1197,7 @@ impl App {
                         .into(),
                     None => widget::container(widget::text::body(fl!("loading")))
                         .center_x(480.0)
-                        .center_y(STRIP_HEIGHT)
+                        .center_y(strip_height)
                         .class(theme::Container::Card)
                         .apply(cosmic::iced::widget::sensor)
                         .key(i)
@@ -1529,12 +1578,22 @@ impl App {
                 column = column.push(warning(fl!("space-low"), None));
             }
         }
-        let mut row = widget::row::with_capacity(4)
-            .spacing(24)
-            .align_y(Alignment::Center)
-            .push(note(fl!("apps-size", size = format_size(apps))))
-            .push(note(fl!("runtimes-size", size = format_size(shared))))
-            .push(note(fl!("data-size", size = format_size(data))));
+        let notes = vec![
+            note(fl!("apps-size", size = format_size(apps))),
+            note(fl!("runtimes-size", size = format_size(shared))),
+            note(fl!("data-size", size = format_size(data))),
+        ];
+        let row: Element<_> = if self.is_narrow() {
+            widget::flex_row(notes)
+                .column_spacing(24)
+                .row_spacing(4)
+                .into()
+        } else {
+            widget::row::with_children(notes)
+                .spacing(24)
+                .align_y(Alignment::Center)
+                .into()
+        };
         let removing = self
             .pending_operations
             .values()
@@ -1546,8 +1605,13 @@ impl App {
                 Some(Message::RemoveUnused),
             );
             if self.size.get().is_some_and(|x| x.width >= WIDE) {
-                row = row.push(widget::space::horizontal()).push(button);
-                column = column.push(row);
+                column = column.push(
+                    widget::row::with_capacity(3)
+                        .push(row)
+                        .push(widget::space::horizontal())
+                        .push(button)
+                        .align_y(Alignment::Center),
+                );
             } else {
                 column = column.push(row).push(button);
             }
@@ -1585,23 +1649,27 @@ impl App {
             .pending_operations
             .values()
             .any(|(op, _)| op.kind == OperationKind::Update);
-        let mut column = widget::column::with_capacity(updates.len() + 1)
-            .spacing(GAP)
-            .push(
+        let title = widget::text::title2(fl!("updates-count", count = updates.len()));
+        let update_all = action_button(
+            fl!("update-all"),
+            theme::Button::Suggested,
+            (!busy).then_some(Message::UpdateAll),
+        );
+        let mut column = widget::column::with_capacity(updates.len() + 3).spacing(GAP);
+        column = if self.is_narrow() {
+            column
+                .push(title)
+                .push(widget::flex_row(vec![update_all, check()]).spacing(GAP))
+        } else {
+            column.push(
                 widget::row::with_capacity(3)
-                    .push(
-                        widget::text::title2(fl!("updates-count", count = updates.len()))
-                            .width(Length::Fill),
-                    )
+                    .push(title.width(Length::Fill))
                     .push(check())
-                    .push(action_button(
-                        fl!("update-all"),
-                        theme::Button::Suggested,
-                        (!busy).then_some(Message::UpdateAll),
-                    ))
+                    .push(update_all)
                     .spacing(GAP)
                     .align_y(Alignment::Center),
-            );
+            )
+        };
         if failed {
             column = column.push(warning(fl!("updates-failed"), None));
         }
@@ -1695,22 +1763,29 @@ impl App {
         if more > 0 {
             text = format!("{text} {}", fl!("and-more", count = more));
         }
-        Some(
+        let row = if self.is_narrow() {
+            // The bar says as much as the number
+            widget::row::with_capacity(3)
+                .push(lines(widget::text::body(text), 2).width(Length::Fill))
+                .push(widget::container(bar(*part)).width(64))
+        } else {
             widget::row::with_capacity(4)
                 .push(widget::text::body(text))
                 .push(bar(*part))
                 .push(widget::text::body(format!("{:.0} %", part * 100.0)))
-                .push(action_button(
-                    fl!("cancel"),
-                    theme::Button::Standard,
-                    Some(Message::CancelOperation(*id)),
-                ))
-                .spacing(16)
-                .align_y(Alignment::Center)
-                .apply(widget::container)
-                .padding([8, 16])
-                .class(theme::Container::Card)
-                .into(),
+        };
+        Some(
+            row.push(action_button(
+                fl!("cancel"),
+                theme::Button::Standard,
+                Some(Message::CancelOperation(*id)),
+            ))
+            .spacing(16)
+            .align_y(Alignment::Center)
+            .apply(widget::container)
+            .padding([8, 16])
+            .class(theme::Container::Card)
+            .into(),
         )
     }
 }
