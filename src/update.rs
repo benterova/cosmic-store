@@ -1104,6 +1104,9 @@ impl App {
                 if let Some(selected) = &mut self.selected_opt {
                     // Only open the gallery when there is a screenshot to show
                     selected.screenshot_gallery = open && !selected.info.screenshots.is_empty();
+                    if !selected.screenshot_gallery {
+                        selected.screenshot_full = None;
+                    }
                 }
             }
             Message::ScreenshotGalleryPrev => {

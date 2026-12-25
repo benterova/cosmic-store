@@ -2511,6 +2511,7 @@ impl Application for App {
             && selected.screenshot_gallery
         {
             selected.screenshot_gallery = false;
+            selected.screenshot_full = None;
             return Task::none();
         }
         if self.core.window.show_context {
