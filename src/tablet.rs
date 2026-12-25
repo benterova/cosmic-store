@@ -51,6 +51,11 @@ const SHORT_TEXT: usize = 700;
 /// Metadata is fetched again when it is older than this
 const METADATA_AGE: std::time::Duration = std::time::Duration::from_secs(24 * 3600);
 
+/// Opening the page asks for updates again when the list is older than this
+pub const UPDATES_AGE: std::time::Duration = std::time::Duration::from_secs(600);
+/// Sizes are measured again when they are older than this
+const USAGE_AGE: std::time::Duration = std::time::Duration::from_secs(300);
+
 pub const COMPOSITOR_ID: &str = "com.system76.CosmicComp";
 
 /// The one key of the compositor's configuration that matters here
@@ -309,7 +314,7 @@ impl App {
     }
 
     /// Find out what the selected application would cost
-    pub fn plan_selected(&self) -> Task<Message> {
+    pub fn plan_selected(&mut self) -> Task<Message> {
         let Some(selected) = &self.selected_opt else {
             return Task::none();
         };
@@ -467,8 +472,19 @@ impl App {
         )
     }
 
+    /// Measure what is installed, unless that was done a moment ago
+    pub fn load_usage_if_old(&mut self) -> Task<Message> {
+        if self.usage_loaded.is_some_and(|x| x.elapsed() < USAGE_AGE) {
+            return Task::none();
+        }
+        self.load_usage()
+    }
+
     /// Measure what is installed
-    pub fn load_usage(&self) -> Task<Message> {
+    pub fn load_usage(&mut self) -> Task<Message> {
+        if !self.backends.is_empty() {
+            self.usage_loaded = Some(std::time::Instant::now());
+        }
         let tasks = self.backends.iter().map(|(name, backend)| {
             let name = *name;
             let backend = backend.clone();

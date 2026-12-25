@@ -81,6 +81,33 @@ pub struct Package {
     pub extra: HashMap<String, String>,
 }
 
+impl Package {
+    /// Everything about an installed package that the pages depend on, except for its metadata
+    fn state(&self) -> impl Ord + '_ {
+        (
+            self.id.raw(),
+            &self.info.source_id,
+            &self.version,
+            // Those of the package that stands for all runtimes
+            &self.info.flatpak_refs,
+            &self.info.pkgnames,
+            self.extra.iter().collect::<BTreeMap<_, _>>(),
+        )
+    }
+}
+
+/// Whether two lists hold the same packages in the same versions, in any order
+pub fn same_packages<'a>(
+    a: impl Iterator<Item = &'a Package>,
+    b: impl Iterator<Item = &'a Package>,
+) -> bool {
+    let mut a: Vec<_> = a.map(Package::state).collect();
+    let mut b: Vec<_> = b.map(Package::state).collect();
+    a.sort_unstable();
+    b.sort_unstable();
+    a == b
+}
+
 pub trait Backend: fmt::Debug + Send + Sync {
     fn load_caches(&mut self, refresh: bool) -> Result<(), Box<dyn Error>>;
     fn info_caches(&self) -> &[AppstreamCache];
@@ -293,4 +320,48 @@ pub fn backends<'a>(
         .filter_map(|result| async move { result })
         // Pin it for `StreamExt::next()`.
         .boxed()
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    fn package(id: &str, source_id: &str, version: &str, refs: &[&str]) -> Package {
+        Package {
+            id: AppId::new(id),
+            icon: widget::icon::from_svg_bytes(Vec::new()),
+            info: Arc::new(AppInfo {
+                source_id: source_id.to_string(),
+                flatpak_refs: refs.iter().map(|x| x.to_string()).collect(),
+                ..Default::default()
+            }),
+            version: version.to_string(),
+            extra: HashMap::new(),
+        }
+    }
+
+    #[test]
+    fn compares_installed_packages() {
+        let krita = package("org.kde.krita", "flathub", "5.2", &[]);
+        let vlc = package("org.videolan.VLC", "flathub", "3.0", &[]);
+        let same = |a: &[&Package], b: &[&Package]| {
+            same_packages(a.iter().copied(), b.iter().copied())
+        };
+        assert!(same(&[], &[]));
+        assert!(same(&[&krita, &vlc], &[&vlc, &krita]));
+        assert!(!same(&[&krita, &vlc], &[&krita]));
+        assert!(!same(
+            &[&krita],
+            &[&package("org.kde.krita", "flathub", "5.3", &[])]
+        ));
+        assert!(!same(
+            &[&krita],
+            &[&package("org.kde.krita", "other", "5.2", &[])]
+        ));
+        // Another runtime
+        assert!(!same(
+            &[&package("a", "flathub", "", &["runtime/x"])],
+            &[&package("a", "flathub", "", &["runtime/x", "runtime/y"])]
+        ));
+    }
 }

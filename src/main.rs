@@ -525,6 +525,10 @@ pub struct App {
     pub update_apps_in_progress: bool,
     /// Prevents multiple instances of `App::update_apps()` tasks
     pub update_apps_scheduled: bool,
+    /// A backend brought new metadata that is not in `apps` yet
+    pub apps_outdated: bool,
+    /// When a backend listed its updates last
+    pub updates_checked: Option<Instant>,
     pub uninstall_purge_data: bool,
     /// Use the layout for touch screens
     pub tablet: bool,
@@ -532,6 +536,8 @@ pub struct App {
     pub show_more: bool,
     pub space: Option<Space>,
     pub usage: BTreeMap<BackendName, Usage>,
+    /// When `usage` was measured, or `None` if something changed since
+    pub usage_loaded: Option<Instant>,
     /// Size of the data that applications keep, by id
     /// An application was removed here, so ask about the runtimes that it leaves
     offer_unused: Option<BackendName>,
@@ -1399,6 +1405,7 @@ impl App {
 
     fn update_apps(&mut self) -> Task<Message> {
         self.update_apps_scheduled = false;
+        self.apps_outdated = false;
         self.update_apps_in_progress = true;
         let backends = self.backends.clone();
         let installed = self.installed.clone();
@@ -2301,12 +2308,15 @@ impl Application for App {
             applet_placement_buttons,
             fetching_backends: false,
             update_apps_scheduled: false,
+            apps_outdated: false,
+            updates_checked: None,
             update_apps_in_progress: false,
             uninstall_purge_data: false,
             tablet: tablet::CompositorConfig::load().tablet_mode,
             show_more: false,
             space: None,
             usage: BTreeMap::new(),
+            usage_loaded: None,
             offer_unused: None,
             data_sizes: HashMap::new(),
             cancels: HashMap::new(),
@@ -2434,6 +2444,11 @@ impl Application for App {
         }
         if let Some(NavPage::Updates) = self.nav_model.active_data::<NavPage>()
             && self.updates.is_some()
+            // The list is asked for again after each operation, too, so looking at it does not have to cost that much
+            && (!self.tablet
+                || self
+                    .updates_checked
+                    .is_none_or(|x| x.elapsed() > tablet::UPDATES_AGE))
         {
             for (name, backend) in self.backends.clone() {
                 commands.push(self.update_backend_installed(name.clone(), backend.clone()));

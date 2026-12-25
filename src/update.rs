@@ -23,7 +23,7 @@ use cosmic::cosmic_config::CosmicConfigEntry;
 use cosmic_panel_config::CosmicPanelConfig;
 use rayon::slice::ParallelSliceMut;
 
-use crate::backend::BackendName;
+use crate::backend::{BackendName, same_packages};
 use crate::nav::NavPage;
 use crate::operation::{Operation, OperationKind, RepositoryAdd};
 use crate::search::{apply_icons_to_results, preserve_icons_from};
@@ -67,6 +67,8 @@ impl App {
             Message::BackendUpdate(name, backend) => {
                 log::debug!("adding backend {name}");
                 self.backends.insert(name.clone(), backend.clone());
+                self.apps_outdated = true;
+                self.usage_loaded = None;
 
                 if let Some(pos) = self
                     .repos_changing
@@ -169,7 +171,7 @@ impl App {
                     self.search_input.clear();
                     let select = self.on_nav_select(id);
                     return if nav_page == NavPage::Installed {
-                        Task::batch([select, self.load_usage()])
+                        Task::batch([select, self.load_usage_if_old()])
                     } else {
                         select
                     };
@@ -365,8 +367,12 @@ impl App {
                 }
             },
             Message::Installed((backend_name, installed)) => {
+                let mut changed = true;
                 let mut installed = match self.installed.take() {
                     Some(mut existing) => {
+                        let old = existing.iter().filter(|x| x.0 == backend_name);
+                        changed = self.apps_outdated
+                            || !same_packages(old.map(|x| &x.1), installed.iter().map(|x| &x.1));
                         existing.retain(|(backend, _)| *backend != backend_name);
                         existing.extend_from_slice(&installed);
                         existing
@@ -394,7 +400,7 @@ impl App {
                 };
 
                 // Delay `App::update_apps` task to allow backends to catch up.
-                if !self.update_apps_scheduled {
+                if changed && !self.update_apps_scheduled {
                     self.update_apps_scheduled = true;
                     return Task::batch([
                         plan,
@@ -405,6 +411,7 @@ impl App {
                         .chain(cosmic::Task::done(action::app(Message::AppsUpdatedStart))),
                     ]);
                 }
+                return plan;
             }
             Message::AppsUpdated(apps, category_index) => {
                 self.apps = apps;
@@ -461,7 +468,7 @@ impl App {
                 // Load icons in background
                 let icons = self.load_installed_icons();
                 if self.tablet && self.nav_page() == NavPage::Installed {
-                    return Task::batch([icons, self.load_usage()]);
+                    return Task::batch([icons, self.load_usage_if_old()]);
                 }
                 return icons;
             }
@@ -561,6 +568,7 @@ impl App {
                 log::debug!("pending complete {id}");
                 self.cancels.remove(&id);
                 self.space = self.free_space();
+                self.usage_loaded = None;
                 let mut measure = false;
                 if let Some((op, _)) = self.pending_operations.remove(&id) {
                     if self.tablet {
@@ -634,6 +642,7 @@ impl App {
                     }
                 }
                 self.space = self.free_space();
+                self.usage_loaded = None;
 
                 let mut tasks = Vec::with_capacity(self.backends.len() * 2 + 2);
                 if self.offer_unused.is_some() {
@@ -1135,6 +1144,7 @@ impl App {
             }
             Message::Updates((backend_name, updates)) => {
                 self.pending_backend_updates.remove(&backend_name);
+                self.updates_checked = Some(Instant::now());
                 let mut updates = match self.updates.take() {
                     Some(mut existing) => {
                         existing.retain(|(backend, _)| *backend != backend_name);
