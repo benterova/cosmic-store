@@ -49,7 +49,7 @@ const MARGIN: u16 = 24;
 /// Pages wider than this place details next to the description
 const WIDE: f32 = 1000.0;
 /// Results on one page. More would be slow to lay out, and nobody scrolls that far.
-const MAX_CARDS: usize = 60;
+pub const MAX_CARDS: usize = 60;
 /// A longer description starts folded
 const SHORT_TEXT: usize = 700;
 /// Metadata is fetched again when it is older than this

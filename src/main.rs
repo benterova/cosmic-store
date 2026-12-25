@@ -34,7 +34,7 @@ use std::{
     hash::Hash,
     path::Path,
     sync::{Arc, Mutex, atomic},
-    time::Instant,
+    time::{Duration, Instant},
 };
 
 use app_id::AppId;
@@ -90,7 +90,7 @@ mod explore;
 use nav::{Category, CategoryIndex, NavPage, ScrollContext};
 mod nav;
 
-use search::{CachedExploreResults, GridMetrics, SearchResult};
+use search::{CachedExploreResults, GridMetrics, SearchResult, apply_icons_to_results};
 mod search;
 
 mod storage;
@@ -109,6 +109,8 @@ pub const ICON_SIZE_PACKAGE: u16 = 64;
 pub const ICON_SIZE_DETAILS: u16 = 128;
 pub const MAX_GRID_WIDTH: f32 = 1600.0;
 pub const MAX_RESULTS: usize = 100;
+/// A search starts when no key was pressed for this long
+const SEARCH_DELAY: Duration = Duration::from_millis(150);
 
 #[derive(Debug, Default, Parser)]
 struct Cli {
@@ -529,6 +531,7 @@ pub struct App {
     pub explore_results_handle: Option<(Arc<atomic::AtomicBool>, cosmic::iced::task::Handle)>,
     pub installed_results: Option<Vec<SearchResult>>,
     pub search_results: Option<(String, Vec<SearchResult>)>,
+    pub search_handle: Option<(Arc<atomic::AtomicBool>, cosmic::iced::task::Handle)>,
     pub selected_opt: Option<Selected>,
     pub applet_placement_buttons: cosmic::widget::segmented_button::SingleSelectModel,
     pub pending_backend_updates:
@@ -643,9 +646,11 @@ impl App {
         self.pending_operations.insert(id, (operation, 0.0));
     }
 
+    /// Find applications and sort them by weight. Icons take longer than the search, so they are only looked up if there
+    /// are backends to take them `icons_from`. Otherwise `load_icons_for_results` has to follow.
     fn generic_search<F: Fn(&AppId, &AppInfo, bool) -> Option<i64> + Send + Sync>(
         apps: &Apps,
-        backends: &Backends,
+        icons_from: Option<&Backends>,
         filter_map: F,
     ) -> Vec<SearchResult> {
         let filter_start = Instant::now();
@@ -700,20 +705,10 @@ impl App {
             num_apps,
             filter_start.elapsed()
         );
-        // Load only enough icons to show one page of results
-        //TODO: load in background
-        for result in results.iter_mut().take(MAX_RESULTS) {
-            let Some(backend) = backends.get(&result.backend_name) else {
-                continue;
-            };
-            let appstream_caches = backend.info_caches();
-            let Some(appstream_cache) = appstream_caches
-                .iter()
-                .find(|x| x.source_id == result.info.source_id)
-            else {
-                continue;
-            };
-            result.icon_opt = Some(appstream_cache.icon(&result.info));
+        if let Some(backends) = icons_from {
+            // Load only enough icons to show one page of results
+            let icons = Self::load_icons_for_results(&results, backends, Some(MAX_RESULTS));
+            apply_icons_to_results(&mut results, icons);
         }
         results
     }
@@ -721,7 +716,6 @@ impl App {
     /// Fast category search using pre-built index - O(results) instead of O(all_apps)
     fn category_search_indexed(
         apps: &Apps,
-        backends: &Backends,
         category_index: &CategoryIndex,
         categories: &[Category],
     ) -> Vec<SearchResult> {
@@ -771,51 +765,35 @@ impl App {
             filter_start.elapsed()
         );
 
-        // Load icons for top results
-        for result in results.iter_mut().take(MAX_RESULTS) {
-            let Some(backend) = backends.get(&result.backend_name) else {
-                continue;
-            };
-            let appstream_caches = backend.info_caches();
-            let Some(appstream_cache) = appstream_caches
-                .iter()
-                .find(|x| x.source_id == result.info.source_id)
-            else {
-                continue;
-            };
-            result.icon_opt = Some(appstream_cache.icon(&result.info));
-        }
         results
     }
 
     fn categories(&self, categories: &'static [Category]) -> Task<Message> {
         let apps = self.apps.clone();
-        let backends = self.backends.clone();
         Task::perform(
             async move {
                 tokio::task::spawn_blocking(move || {
                     let start = Instant::now();
                     let applet_provide = AppProvide::Id("com.system76.CosmicApplet".to_string());
-                    let results =
-                        Self::generic_search(&apps, &backends, |_id, info, _installed| {
-                            if !matches!(info.kind, AppKind::DesktopApplication) {
-                                return None;
-                            }
-                            for category in categories {
-                                //TODO: this hack makes it easier to add applets to the nav bar
-                                if matches!(category, Category::CosmicApplet) {
-                                    if info.provides.contains(&applet_provide) {
-                                        return Some(-(info.monthly_downloads as i64));
-                                    }
-                                } else {
-                                    //TODO: contains doesn't work due to type mismatch
-                                    if info.categories.iter().any(|x| x == category.id()) {
-                                        return Some(-(info.monthly_downloads as i64));
-                                    }
+                    let results = Self::generic_search(&apps, None, |_id, info, _installed| {
+                        if !matches!(info.kind, AppKind::DesktopApplication) {
+                            return None;
+                        }
+                        for category in categories {
+                            //TODO: this hack makes it easier to add applets to the nav bar
+                            if matches!(category, Category::CosmicApplet) {
+                                if info.provides.contains(&applet_provide) {
+                                    return Some(-(info.monthly_downloads as i64));
+                                }
+                            } else {
+                                //TODO: contains doesn't work due to type mismatch
+                                if info.categories.iter().any(|x| x == category.id()) {
+                                    return Some(-(info.monthly_downloads as i64));
                                 }
                             }
-                            None
-                        });
+                        }
+                        None
+                    });
                     let duration = start.elapsed();
                     log::info!(
                         "searched for categories {:?} in {:?}, found {} results",
@@ -835,13 +813,12 @@ impl App {
     fn search_explore_page(
         explore_page: ExplorePage,
         apps: &Apps,
-        backends: &Backends,
         category_index: &CategoryIndex,
     ) -> Vec<SearchResult> {
         let now = chrono::Utc::now().timestamp();
         match explore_page {
             ExplorePage::EditorsChoice => {
-                Self::generic_search(apps, backends, |id, _info, _installed| {
+                Self::generic_search(apps, None, |id, _info, _installed| {
                     EDITORS_CHOICE
                         .iter()
                         .position(|choice_id| choice_id == &id.normalized())
@@ -849,7 +826,7 @@ impl App {
                 })
             }
             ExplorePage::PopularApps => {
-                Self::generic_search(apps, backends, |_id, info, _installed| {
+                Self::generic_search(apps, None, |_id, info, _installed| {
                     if !matches!(info.kind, AppKind::DesktopApplication) {
                         return None;
                     }
@@ -858,7 +835,7 @@ impl App {
             }
             ExplorePage::MadeForCosmic => {
                 let provide = AppProvide::Id("com.system76.CosmicApplication".to_string());
-                Self::generic_search(apps, backends, |_id, info, _installed| {
+                Self::generic_search(apps, None, |_id, info, _installed| {
                     if !matches!(info.kind, AppKind::DesktopApplication) {
                         return None;
                     }
@@ -870,13 +847,13 @@ impl App {
                 })
             }
             ExplorePage::NewApps => {
-                Self::generic_search(apps, backends, |_id, _info, _installed| {
+                Self::generic_search(apps, None, |_id, _info, _installed| {
                     //TODO
                     None
                 })
             }
             ExplorePage::RecentlyUpdated => {
-                Self::generic_search(apps, backends, |id, info, _installed| {
+                Self::generic_search(apps, None, |id, info, _installed| {
                     if !matches!(info.kind, AppKind::DesktopApplication) {
                         return None;
                     }
@@ -904,7 +881,7 @@ impl App {
                 })
             }
             _ if !explore_page.picks().is_empty() => {
-                Self::generic_search(apps, backends, |id, _info, _installed| {
+                Self::generic_search(apps, None, |id, _info, _installed| {
                     let picks = explore_page.picks();
                     picks
                         .iter()
@@ -914,7 +891,7 @@ impl App {
             }
             _ => {
                 let categories = explore_page.categories();
-                Self::category_search_indexed(apps, backends, category_index, categories)
+                Self::category_search_indexed(apps, category_index, categories)
             }
         }
     }
@@ -936,8 +913,7 @@ impl App {
                 }
 
                 let start = Instant::now();
-                let results =
-                    Self::search_explore_page(explore_page, &apps, &backends, &category_index);
+                let results = Self::search_explore_page(explore_page, &apps, &category_index);
                 log::info!(
                     "searched for {:?} in {:?}, found {} results",
                     explore_page,
@@ -955,17 +931,26 @@ impl App {
         })
     }
 
+    /// Number of results that a page shows, or that need an icon at least
+    fn shown_results(&self) -> usize {
+        if self.tablet {
+            tablet::MAX_CARDS
+        } else {
+            MAX_RESULTS
+        }
+    }
+
     fn load_explore_icons(&self, explore_page: ExplorePage) -> Task<Message> {
         let results = match self.explore_results.get(&explore_page) {
             Some(results) => results.clone(),
             None => return Task::none(),
         };
         let backends = self.backends.clone();
+        let limit = self.shown_results();
         Task::perform(
             async move {
                 tokio::task::spawn_blocking(move || {
-                    let icons =
-                        Self::load_icons_for_results(&results, &backends, Some(MAX_RESULTS));
+                    let icons = Self::load_icons_for_results(&results, &backends, Some(limit));
                     action::app(Message::ExploreIconsLoaded(explore_page, icons))
                 })
                 .await
@@ -981,11 +966,11 @@ impl App {
             _ => return Task::none(),
         };
         let backends = self.backends.clone();
+        let limit = self.shown_results();
         Task::perform(
             async move {
                 tokio::task::spawn_blocking(move || {
-                    let icons =
-                        Self::load_icons_for_results(&results, &backends, Some(MAX_RESULTS));
+                    let icons = Self::load_icons_for_results(&results, &backends, Some(limit));
                     action::app(Message::CategoryIconsLoaded(categories, icons))
                 })
                 .await
@@ -1021,11 +1006,11 @@ impl App {
             _ => return Task::none(),
         };
         let backends = self.backends.clone();
+        let limit = self.shown_results();
         Task::perform(
             async move {
                 tokio::task::spawn_blocking(move || {
-                    let icons =
-                        Self::load_icons_for_results(&results, &backends, Some(MAX_RESULTS));
+                    let icons = Self::load_icons_for_results(&results, &backends, Some(limit));
                     action::app(Message::SearchIconsLoaded(input, icons))
                 })
                 .await
@@ -1033,6 +1018,15 @@ impl App {
             },
             |x| x,
         )
+    }
+
+    fn icon_of(&self, backend_name: BackendName, info: &AppInfo) -> Option<widget::icon::Handle> {
+        self.backends
+            .get(&backend_name)?
+            .info_caches()
+            .iter()
+            .find(|x| x.source_id == info.source_id)
+            .map(|x| x.icon(info))
     }
 
     fn load_icons_for_results(
@@ -1071,12 +1065,11 @@ impl App {
 
     fn installed_results(&self) -> Task<Message> {
         let apps = self.apps.clone();
-        let backends = self.backends.clone();
         Task::perform(
             async move {
                 tokio::task::spawn_blocking(move || {
                     let start = Instant::now();
-                    let results = Self::generic_search(&apps, &backends, |id, _info, installed| {
+                    let results = Self::generic_search(&apps, None, |id, _info, installed| {
                         if installed {
                             Some(if id.is_system() { -1 } else { 0 })
                         } else {
@@ -1098,7 +1091,39 @@ impl App {
         )
     }
 
-    fn search(&self) -> Task<Message> {
+    /// Search for what the user types, when the last key was a moment ago
+    fn live_search(&mut self) -> Task<Message> {
+        self.start_search(Some(SEARCH_DELAY))
+    }
+
+    fn search(&mut self) -> Task<Message> {
+        self.start_search(None)
+    }
+
+    fn start_search(&mut self, delay: Option<Duration>) -> Task<Message> {
+        let mut handle = self.search_handle.take();
+        let task = abortable_task(&mut handle, |cancel| {
+            let search = self.search_task(cancel);
+            match delay {
+                Some(delay) => cosmic::Task::future(tokio::time::sleep(delay))
+                    .discard()
+                    .chain(search),
+                None => search,
+            }
+        });
+        self.search_handle = handle;
+        task
+    }
+
+    /// Forget a search that still runs or waits for the next key
+    pub fn cancel_search(&mut self) {
+        if let Some((cancel, task)) = self.search_handle.take() {
+            cancel.store(true, atomic::Ordering::Relaxed);
+            task.abort();
+        }
+    }
+
+    fn search_task(&self, cancel: Arc<atomic::AtomicBool>) -> Task<Message> {
         let input = self.search_input.clone();
 
         // Handle supported URI schemes before trying plain text search
@@ -1142,49 +1167,53 @@ impl App {
             }
         };
         let apps = self.apps.clone();
-        let backends = self.backends.clone();
         Task::perform(
             async move {
                 tokio::task::spawn_blocking(move || {
                     let start = Instant::now();
-                    let results =
-                        Self::generic_search(&apps, &backends, |_id, info, _installed| {
-                            if !matches!(info.kind, AppKind::DesktopApplication) {
-                                return None;
-                            }
-                            //TODO: improve performance
-                            let stats_weight = |weight: i64| -> i64 {
-                                //TODO: make sure no overflows
-                                (weight << 56) - (info.monthly_downloads as i64)
-                            };
+                    let results = Self::generic_search(&apps, None, |_id, info, _installed| {
+                        if cancel.load(atomic::Ordering::Relaxed) {
+                            return None;
+                        }
+                        if !matches!(info.kind, AppKind::DesktopApplication) {
+                            return None;
+                        }
+                        //TODO: improve performance
+                        let stats_weight = |weight: i64| -> i64 {
+                            //TODO: make sure no overflows
+                            (weight << 56) - (info.monthly_downloads as i64)
+                        };
 
-                            //TODO: fuzzy match (nucleus-matcher?)
-                            let regex_weight = |string: &str, weight: i64| -> Option<i64> {
-                                let mat = regex.find(string)?;
-                                if mat.range().start == 0 {
-                                    if mat.range().end == string.len() {
-                                        // String equals search phrase
-                                        Some(stats_weight(weight))
-                                    } else {
-                                        // String starts with search phrase
-                                        Some(stats_weight(weight + 1))
-                                    }
+                        //TODO: fuzzy match (nucleus-matcher?)
+                        let regex_weight = |string: &str, weight: i64| -> Option<i64> {
+                            let mat = regex.find(string)?;
+                            if mat.range().start == 0 {
+                                if mat.range().end == string.len() {
+                                    // String equals search phrase
+                                    Some(stats_weight(weight))
                                 } else {
-                                    // String contains search phrase
-                                    Some(stats_weight(weight + 2))
+                                    // String starts with search phrase
+                                    Some(stats_weight(weight + 1))
                                 }
-                            };
-                            if let Some(weight) = regex_weight(&info.name, 0) {
-                                return Some(weight);
+                            } else {
+                                // String contains search phrase
+                                Some(stats_weight(weight + 2))
                             }
-                            if let Some(weight) = regex_weight(&info.summary, 3) {
-                                return Some(weight);
-                            }
-                            if let Some(weight) = regex_weight(&info.description, 6) {
-                                return Some(weight);
-                            }
-                            None
-                        });
+                        };
+                        if let Some(weight) = regex_weight(&info.name, 0) {
+                            return Some(weight);
+                        }
+                        if let Some(weight) = regex_weight(&info.summary, 3) {
+                            return Some(weight);
+                        }
+                        if let Some(weight) = regex_weight(&info.description, 6) {
+                            return Some(weight);
+                        }
+                        None
+                    });
+                    if cancel.load(atomic::Ordering::Relaxed) {
+                        return action::none();
+                    }
                     let duration = start.elapsed();
                     log::info!(
                         "searched for {:?} in {:?}, found {} results",
@@ -1215,6 +1244,8 @@ impl App {
             info.source_id
         );
 
+        // The icon of a result may still be missing
+        let icon_opt = icon_opt.or_else(|| self.icon_of(backend_name, &info));
         let sources = self.selected_sources(backend_name, &id, &info);
         let addons = self.selected_addons(backend_name, &id, &info);
         let screenshots = screenshot_image::first_wanted(info.screenshots.len());
@@ -1684,7 +1715,7 @@ impl App {
                 tokio::task::spawn_blocking(move || {
                     let start = Instant::now();
                     let results =
-                        Self::generic_search(&apps, &backends, |id, _info, _installed| {
+                        Self::generic_search(&apps, Some(&backends), |id, _info, _installed| {
                             //TODO: fuzzy search with lower weight?
                             if id == &component_id { Some(0) } else { None }
                         });
@@ -1823,7 +1854,7 @@ impl App {
                 tokio::task::spawn_blocking(move || {
                     let start = Instant::now();
                     let results =
-                        Self::generic_search(&apps, &backends, |_id, info, _installed| {
+                        Self::generic_search(&apps, Some(&backends), |_id, info, _installed| {
                             //TODO: monthly downloads as weight?
                             if info.provides.contains(&provide) {
                                 Some(-(info.monthly_downloads as i64))
@@ -2324,6 +2355,7 @@ impl Application for App {
             explore_results_handle: None,
             installed_results: None,
             search_results: None,
+            search_handle: None,
             selected_opt: None,
             applet_placement_buttons,
             fetching_backends: false,
@@ -2435,6 +2467,7 @@ impl Application for App {
         } else if self.search_active {
             // Close search if open
             self.search_active = false;
+            self.cancel_search();
             if self.search_results.take().is_some() {
                 return self.update_scroll();
             }
@@ -2447,6 +2480,7 @@ impl Application for App {
         self.explore_page_opt = None;
         self.search_active = false;
         self.search_results = None;
+        self.cancel_search();
         self.selected_opt = None;
         self.nav_model.activate(id);
         let mut commands = Vec::with_capacity(2);

@@ -476,7 +476,10 @@ impl App {
             Message::AppsUpdatedFinished => {
                 self.update_apps_in_progress = false;
             }
-            Message::InstalledResults(installed_results) => {
+            Message::InstalledResults(mut installed_results) => {
+                if let Some(old_results) = &self.installed_results {
+                    preserve_icons_from(old_results, &mut installed_results);
+                }
                 self.installed_results = Some(installed_results);
                 // Load icons in background
                 let icons = self.load_installed_icons();
@@ -543,7 +546,7 @@ impl App {
                     self.search_input.push_str(&text);
                     return Task::batch([
                         widget::text_input::focus(self.search_id.clone()),
-                        self.search(),
+                        self.live_search(),
                     ]);
                 }
             }
@@ -781,6 +784,7 @@ impl App {
             Message::SearchClear => {
                 self.search_active = false;
                 self.search_input.clear();
+                self.cancel_search();
                 if self.search_results.take().is_some() {
                     return self.update_scroll();
                 }
@@ -790,8 +794,9 @@ impl App {
                     self.search_input = input;
                     // This performs live search
                     if !self.search_input.is_empty() {
-                        return self.search();
+                        return self.live_search();
                     }
+                    self.cancel_search();
                 }
             }
             Message::SearchResults(input, mut results, auto_select) => {
