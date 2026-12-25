@@ -103,6 +103,10 @@ debug = true
 [workspace]
 members = ["flathub-stats"]
 
+# Fixed version of 1.7.0, whose threads can get stuck and keep waking up
+[patch.crates-io]
+blocking = { git = "https://github.com/benterova/blocking", rev = "879a04b9709a5347dd528cf2d51caab6dcbfd24a" }
+
 # [patch.'https://github.com/pop-os/cosmic-text.git']
 # cosmic-text = { path = "../cosmic-text" }
 
