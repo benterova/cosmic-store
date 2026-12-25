@@ -72,6 +72,17 @@ mod pkgar;
 #[cfg(feature = "rpm-ostree")]
 mod rpm_ostree;
 
+/// Whether to fetch metadata before loading it
+#[derive(Clone, Copy, Debug, Eq, PartialEq)]
+pub enum Refresh {
+    /// Work with what is on the disk
+    No,
+    /// Somebody waits for it
+    Now,
+    /// Nobody waits for it, so it must not get in the way of drawing
+    Background,
+}
+
 #[derive(Clone, Debug)]
 pub struct Package {
     pub id: AppId,
@@ -109,7 +120,7 @@ pub fn same_packages<'a>(
 }
 
 pub trait Backend: fmt::Debug + Send + Sync {
-    fn load_caches(&mut self, refresh: bool) -> Result<(), Box<dyn Error>>;
+    fn load_caches(&mut self, refresh: Refresh) -> Result<(), Box<dyn Error>>;
     fn info_caches(&self) -> &[AppstreamCache];
     fn installed(&self) -> Result<Vec<Package>, Box<dyn Error>>;
     fn updates(&self) -> Result<Vec<Package>, Box<dyn Error>>;
@@ -149,7 +160,7 @@ pub type Backends = BTreeMap<BackendName, Arc<dyn Backend>>;
 /// Load store backends using rayon parallelism and concurrency.
 pub fn backends<'a>(
     locale: &'a str,
-    refresh: bool,
+    refresh: Refresh,
 ) -> impl futures::Stream<Item = (BackendName, Arc<dyn Backend>)> + Send + Unpin + 'static {
     let backends = futures::stream::FuturesUnordered::new();
 
@@ -344,9 +355,8 @@ mod tests {
     fn compares_installed_packages() {
         let krita = package("org.kde.krita", "flathub", "5.2", &[]);
         let vlc = package("org.videolan.VLC", "flathub", "3.0", &[]);
-        let same = |a: &[&Package], b: &[&Package]| {
-            same_packages(a.iter().copied(), b.iter().copied())
-        };
+        let same =
+            |a: &[&Package], b: &[&Package]| same_packages(a.iter().copied(), b.iter().copied());
         assert!(same(&[], &[]));
         assert!(same(&[&krita, &vlc], &[&vlc, &krita]));
         assert!(!same(&[&krita, &vlc], &[&krita]));

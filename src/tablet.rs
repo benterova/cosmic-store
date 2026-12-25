@@ -10,8 +10,7 @@ use cosmic::{
     app::Task,
     cosmic_config::{self, CosmicConfigEntry, cosmic_config_derive::CosmicConfigEntry},
     iced::{
-        Alignment, Background, Color, ContentFit, Length, Size,
-        Rectangle, Vector,
+        Alignment, Background, Color, ContentFit, Length, Rectangle, Size, Vector,
         core::{
             text::{Ellipsize, EllipsizeHeightLimit},
             widget::operation,
@@ -59,6 +58,9 @@ const METADATA_AGE: std::time::Duration = std::time::Duration::from_secs(24 * 36
 pub const UPDATES_AGE: std::time::Duration = std::time::Duration::from_secs(600);
 /// Sizes are measured again when they are older than this
 const USAGE_AGE: std::time::Duration = std::time::Duration::from_secs(300);
+
+/// Time after the start in which the store does not fetch metadata, because the user looks around then
+const REFRESH_DELAY: std::time::Duration = std::time::Duration::from_secs(15);
 
 pub const COMPOSITOR_ID: &str = "com.system76.CosmicComp";
 
@@ -389,6 +391,7 @@ impl App {
     pub fn refresh_if_old(&self) -> Task<Message> {
         let backends = self.backends.clone();
         Task::future(async move {
+            tokio::time::sleep(REFRESH_DELAY).await;
             let old = tokio::task::spawn_blocking(move || {
                 backends.values().any(|x| x.is_older_than(METADATA_AGE))
             })

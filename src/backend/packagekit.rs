@@ -11,7 +11,7 @@ use packagekit_zbus::{
 };
 use std::{collections::HashMap, error::Error, fmt::Write, sync::Arc};
 
-use super::{Backend, Package};
+use super::{Backend, Package, Refresh};
 use crate::{AppId, AppInfo, AppUrl, AppstreamCache, GStreamerCodec, Operation, OperationKind};
 
 #[derive(Debug)]
@@ -311,8 +311,8 @@ impl Packagekit {
 }
 
 impl Backend for Packagekit {
-    fn load_caches(&mut self, refresh: bool) -> Result<(), Box<dyn Error>> {
-        if refresh {
+    fn load_caches(&mut self, refresh: Refresh) -> Result<(), Box<dyn Error>> {
+        if refresh != Refresh::No {
             let tx = self.transaction()?;
             tx.set_hints(&["interactive=true", "cache-age=300"])?;
             tx.refresh_cache(false)?;

@@ -46,7 +46,7 @@ mod app_info;
 use appstream_cache::AppstreamCache;
 mod appstream_cache;
 
-use backend::{BackendName, Backends, Package};
+use backend::{BackendName, Backends, Package, Refresh};
 mod backend;
 
 use config::{AppTheme, CONFIG_VERSION, Config};
@@ -1275,7 +1275,7 @@ impl App {
         )
     }
 
-    fn update_backends(&mut self, refresh: bool) -> Task<Message> {
+    fn update_backends(&mut self, refresh: Refresh) -> Task<Message> {
         let locale = self.locale.clone();
 
         let backend_updates = backend::backends(&locale, refresh)
@@ -2366,7 +2366,7 @@ impl Application for App {
 
         let command = Task::batch([
             app.update_title(),
-            app.update_backends(false),
+            app.update_backends(Refresh::No),
             // Run one-time preview cache cleanup in background
             Task::perform(
                 async {

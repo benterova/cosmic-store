@@ -23,7 +23,7 @@ use cosmic::cosmic_config::CosmicConfigEntry;
 use cosmic_panel_config::CosmicPanelConfig;
 use rayon::slice::ParallelSliceMut;
 
-use crate::backend::{BackendName, same_packages};
+use crate::backend::{BackendName, Refresh, same_packages};
 use crate::nav::{NavPage, ScrollContext};
 use crate::operation::{Operation, OperationKind, RepositoryAdd};
 use crate::search::{apply_icons_to_results, preserve_icons_from};
@@ -127,8 +127,11 @@ impl App {
                 }
             }
             Message::RefreshIfOld => {
+                if !self.pending_operations.is_empty() || self.fetching_backends {
+                    return self.refresh_if_old();
+                }
                 log::info!("metadata is old, fetching it again");
-                return self.update_backends(true);
+                return self.update_backends(Refresh::Background);
             }
             Message::RemoveUnused => {
                 let backends: Vec<_> = self
@@ -233,7 +236,7 @@ impl App {
                 //TODO: this only checks updates if they have already been checked
                 if self.updates.take().is_some() {
                     if self.pending_operations.is_empty() {
-                        return self.update_backends(true);
+                        return self.update_backends(Refresh::Now);
                     } else {
                         log::warn!("cannot check for updates, operations are in progress");
                     }
@@ -614,7 +617,7 @@ impl App {
                     if !self.repos_changing.is_empty() {
                         return Task::batch([
                             self.update_notification(),
-                            self.update_backends(true),
+                            self.update_backends(Refresh::Now),
                         ]);
                     }
 
@@ -662,7 +665,7 @@ impl App {
                     if !self.repos_changing.is_empty() {
                         return Task::batch([
                             self.update_notification(),
-                            self.update_backends(true),
+                            self.update_backends(Refresh::Now),
                         ]);
                     }
 

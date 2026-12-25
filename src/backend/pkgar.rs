@@ -1,7 +1,7 @@
 use cosmic::widget;
 use std::{collections::HashMap, error::Error, fmt::Write, fs, sync::Arc};
 
-use super::{Backend, Package};
+use super::{Backend, Package, Refresh};
 use crate::{AppId, AppInfo, AppstreamCache, Operation};
 
 #[derive(Debug)]
@@ -25,7 +25,7 @@ impl Pkgar {
 }
 
 impl Backend for Pkgar {
-    fn load_caches(&mut self, _refresh: bool) -> Result<(), Box<dyn Error>> {
+    fn load_caches(&mut self, _refresh: Refresh) -> Result<(), Box<dyn Error>> {
         for appstream_cache in self.appstream_caches.iter_mut() {
             appstream_cache.reload();
         }

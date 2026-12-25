@@ -14,7 +14,7 @@ use std::{
     time::Duration,
 };
 
-use super::{Backend, Cancel, Package};
+use super::{Backend, Cancel, Package, Refresh};
 use crate::storage::{Step, Usage};
 use crate::{
     AppId, AppInfo, AppUrl, AppstreamCache, Operation, OperationKind, RepositoryRemoveError,
@@ -24,6 +24,22 @@ use crate::{
 pub struct Flatpak {
     user: bool,
     appstream_caches: Vec<AppstreamCache>,
+}
+
+/// A few threads that give way to everything else, for work that nobody waits for
+fn background_pool() -> Option<rayon::ThreadPool> {
+    rayon::ThreadPoolBuilder::new()
+        .num_threads(3)
+        .thread_name(|i| format!("background-{i}"))
+        .start_handler(|_| {
+            // SAFETY: only changes the priority of the calling thread, which is what 0 stands for on Linux
+            unsafe {
+                libc::setpriority(libc::PRIO_PROCESS as _, 0, 10);
+            }
+        })
+        .build()
+        .inspect_err(|err| log::warn!("failed to start background threads: {}", err))
+        .ok()
 }
 
 impl Flatpak {
@@ -218,14 +234,19 @@ impl Flatpak {
 }
 
 impl Backend for Flatpak {
-    fn load_caches(&mut self, refresh: bool) -> Result<(), Box<dyn Error>> {
+    fn load_caches(&mut self, refresh: Refresh) -> Result<(), Box<dyn Error>> {
         let inst = self.installation()?;
-        let appstream_caches = std::mem::take(&mut self.appstream_caches);
+        let mut appstream_caches = std::mem::take(&mut self.appstream_caches);
+        let user = self.user;
+        let pool = Arc::new(match refresh {
+            Refresh::Background => background_pool(),
+            _ => None,
+        });
         let local_set = tokio::task::LocalSet::new();
 
         self.appstream_caches = futures::executor::block_on(async move {
             local_set.run_until(async move {
-                if refresh {
+                if refresh != Refresh::No {
                     if let Ok(remotes) = inst.list_remotes(Cancellable::NONE) {
                         remotes.into_iter()
                             .filter_map(|remote| remote.name())
@@ -249,18 +270,35 @@ impl Backend for Flatpak {
                                 }
                             });
                     }
+
+                    // New metadata lies in another directory, so look for the files again. Otherwise the cache of the
+                    // old ones still seems to be right.
+                    if let Some(locale) = appstream_caches.first().map(|x| x.locale.clone()) {
+                        match Self::new(user, &locale) {
+                            Ok(new) => appstream_caches = new.appstream_caches,
+                            Err(err) => {
+                                log::warn!("failed to look for new metadata: {}", err);
+                            }
+                        }
+                    }
                 }
 
                 // Parallel reload of appstream caches.
                 appstream_caches
                     .into_iter()
-                    .map(|mut cache| async move {
-                        tokio::task::spawn_blocking(move || {
-                            cache.reload();
-                            cache
-                        })
-                        .await
-                        .expect("flatpak worker thread failed to join")
+                    .map(|mut cache| {
+                        let pool = pool.clone();
+                        async move {
+                            tokio::task::spawn_blocking(move || {
+                                match pool.as_ref() {
+                                    Some(pool) => pool.install(|| cache.reload()),
+                                    None => cache.reload(),
+                                }
+                                cache
+                            })
+                            .await
+                            .expect("flatpak worker thread failed to join")
+                        }
                     })
                     .collect::<futures::stream::FuturesOrdered<_>>()
                     .collect::<Vec<AppstreamCache>>()

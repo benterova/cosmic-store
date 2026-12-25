@@ -6,7 +6,7 @@ use std::{
     sync::Arc,
 };
 
-use super::{Backend, Package};
+use super::{Backend, Package, Refresh};
 use crate::{AppId, AppInfo, AppstreamCache, GStreamerCodec, Operation, OperationKind};
 
 #[derive(Debug)]
@@ -133,8 +133,8 @@ impl RpmOstree {
 }
 
 impl Backend for RpmOstree {
-    fn load_caches(&mut self, refresh: bool) -> Result<(), Box<dyn Error>> {
-        if refresh {
+    fn load_caches(&mut self, refresh: Refresh) -> Result<(), Box<dyn Error>> {
+        if refresh != Refresh::No {
             // Refresh appstream cache
             log::info!("Refreshing rpm-ostree appstream cache");
             for cache in self.appstream_caches.iter_mut() {

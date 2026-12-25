@@ -58,6 +58,13 @@ pub struct AppstreamCache {
     pub addons: HashMap<AppId, Vec<AppId>>,
 }
 
+/// Written before a cache, to find out whether it is current without decoding all of it
+#[derive(Debug, Eq, PartialEq, bitcode::Decode, bitcode::Encode)]
+struct CacheHeader {
+    path_tags: BTreeMap<String, AppstreamCacheTag>,
+    locale: String,
+}
+
 /// Splits an AppStream collection into the texts of its components, without a tree of the whole document.
 struct ComponentReader<R> {
     reader: R,
@@ -295,7 +302,38 @@ impl AppstreamCache {
 
     /// Versioned filename of cache
     fn cache_filename() -> &'static str {
-        "appstream_cache-v4.bitcode-v0-6"
+        "appstream_cache-v5.bitcode-v0-6"
+    }
+
+    fn header(&self) -> CacheHeader {
+        CacheHeader {
+            path_tags: self.path_tags.clone(),
+            locale: self.locale.clone(),
+        }
+    }
+
+    /// The content of the cache file: the length of the header, the header and the cache
+    fn to_file(&self) -> Vec<u8> {
+        let header = bitcode::encode(&self.header());
+        let mut data = (header.len() as u32).to_le_bytes().to_vec();
+        data.extend(header);
+        data.extend(bitcode::encode(self));
+        data
+    }
+
+    /// Read what `to_file` wrote. `None` if it was made from other files or for another language than `self`.
+    fn from_file(&self, mut file: impl Read) -> Result<Option<Self>, Box<dyn Error>> {
+        let mut length = [0; 4];
+        file.read_exact(&mut length)?;
+        let length = u32::from_le_bytes(length);
+        let mut data = Vec::new();
+        file.by_ref().take(length.into()).read_to_end(&mut data)?;
+        if bitcode::decode::<CacheHeader>(&data)? != self.header() {
+            return Ok(None);
+        }
+        data.clear();
+        file.read_to_end(&mut data)?;
+        Ok(Some(bitcode::decode(&data)?))
     }
 
     /// Remove all files from cache not matching filename
@@ -381,7 +419,7 @@ impl AppstreamCache {
         };
         let cache_path = cache_dir.join(Self::cache_filename());
 
-        let data = match fs::read(&cache_path) {
+        let file = match fs::File::open(&cache_path) {
             Ok(ok) => ok,
             Err(err) => {
                 log::warn!("failed to read cache {:?}: {}", cache_path, err);
@@ -389,25 +427,21 @@ impl AppstreamCache {
             }
         };
 
-        let cache = match bitcode::decode::<Self>(&data) {
-            Ok(ok) => ok,
+        //TODO: icons_paths intentionally ignored, should it be?
+        let cache = match self.from_file(file) {
+            Ok(Some(some)) => some,
+            Ok(None) => {
+                log::info!(
+                    "cache {:?} path tags or locale mismatch, needs refresh",
+                    cache_name
+                );
+                return false;
+            }
             Err(err) => {
                 log::warn!("failed to decode cache {:?}: {}", cache_name, err);
                 return false;
             }
         };
-
-        if cache.path_tags != self.path_tags {
-            log::info!("cache {:?} path tags mismatch, needs refresh", cache_name);
-            return false;
-        }
-
-        //TODO: icons_paths intentionally ignored, should it be?
-
-        if cache.locale != self.locale {
-            log::info!("cache {:?} locale mismatch, needs refresh", cache_name);
-            return false;
-        }
 
         // Everything matches, copy infos and pkgnames
         self.infos = cache.infos;
@@ -424,7 +458,7 @@ impl AppstreamCache {
     pub fn save_cache(&self, cache_name: &str) {
         let start = Instant::now();
 
-        let bitcode = bitcode::encode::<Self>(self);
+        let data = self.to_file();
 
         let cache_dir = match self.cache_dir(cache_name) {
             Some(some) => some,
@@ -439,7 +473,7 @@ impl AppstreamCache {
             &cache_path,
             atomicwrites::OverwriteBehavior::AllowOverwrite,
         )
-        .write(|file| file.write_all(&bitcode))
+        .write(|file| file.write_all(&data))
         {
             Ok(()) => {}
             Err(err) => {
@@ -1241,6 +1275,32 @@ mod tests {
             }
         }
         assert_eq!(ids, ["a", "b", "c"]);
+    }
+
+    #[test]
+    fn reads_only_a_current_cache() {
+        let tag = |modified| AppstreamCacheTag { modified, size: 5 };
+        let cache = |modified, locale: &str| AppstreamCache {
+            path_tags: BTreeMap::from([("appstream.xml.gz".to_string(), tag(modified))]),
+            locale: locale.to_string(),
+            ..Default::default()
+        };
+        let mut written = cache(1, "de");
+        let info = AppInfo {
+            name: "Krita".to_string(),
+            ..Default::default()
+        };
+        written.infos.insert(AppId::new("krita"), Arc::new(info));
+        let file = written.to_file();
+
+        let read = cache(1, "de").from_file(Slow(&file)).unwrap().unwrap();
+        assert_eq!(read.infos[&AppId::new("krita")].name, "Krita");
+        assert!(cache(2, "de").from_file(Slow(&file)).unwrap().is_none());
+        assert!(cache(1, "en").from_file(Slow(&file)).unwrap().is_none());
+        // Cut off, or something else
+        assert!(cache(1, "de").from_file(&file[..file.len() - 3]).is_err());
+        assert!(cache(1, "de").from_file(&[255; 40][..]).is_err());
+        assert!(cache(1, "de").from_file(&[][..]).is_err());
     }
 
     #[test]
