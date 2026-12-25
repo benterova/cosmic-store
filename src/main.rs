@@ -109,6 +109,8 @@ pub const ICON_SIZE_PACKAGE: u16 = 64;
 pub const ICON_SIZE_DETAILS: u16 = 128;
 pub const MAX_GRID_WIDTH: f32 = 1600.0;
 pub const MAX_RESULTS: usize = 100;
+/// Icons in each section of the start page that are there from the first frame on
+const MAX_START_ICONS: usize = 12;
 /// A search starts when no key was pressed for this long
 const SEARCH_DELAY: Duration = Duration::from_millis(150);
 
@@ -688,6 +690,7 @@ impl App {
                     backend_name: *backend_name,
                     id: id.clone(),
                     icon_opt: None,
+                    icon_path: None,
                     info: info.clone(),
                     weight,
                 })
@@ -707,7 +710,7 @@ impl App {
         );
         if let Some(backends) = icons_from {
             // Load only enough icons to show one page of results
-            let icons = Self::load_icons_for_results(&results, backends, Some(MAX_RESULTS));
+            let icons = Self::load_icons_for_results(&results, backends, Some(MAX_RESULTS), None);
             apply_icons_to_results(&mut results, icons);
         }
         results
@@ -744,6 +747,7 @@ impl App {
                     backend_name: *backend_name,
                     id: (*id).clone(),
                     icon_opt: None,
+                    icon_path: None,
                     info: info.clone(),
                     weight: -(info.monthly_downloads as i64),
                 })
@@ -940,17 +944,28 @@ impl App {
         }
     }
 
+    /// Size in pixels of the icons on cards, if they are to be decoded in the background
+    fn icon_size(&self) -> Option<u32> {
+        self.tablet.then_some(tablet::ICON_PIXELS)
+    }
+
     fn load_explore_icons(&self, explore_page: ExplorePage) -> Task<Message> {
         let results = match self.explore_results.get(&explore_page) {
             Some(results) => results.clone(),
             None => return Task::none(),
         };
         let backends = self.backends.clone();
-        let limit = self.shown_results();
+        let limit = if self.tablet && self.explore_page_opt != Some(explore_page) {
+            tablet::MAX_START_COLUMNS * tablet::start_page_rows(explore_page)
+        } else {
+            self.shown_results()
+        };
+        let size = self.icon_size();
         Task::perform(
             async move {
                 tokio::task::spawn_blocking(move || {
-                    let icons = Self::load_icons_for_results(&results, &backends, Some(limit));
+                    let icons =
+                        Self::load_icons_for_results(&results, &backends, Some(limit), size);
                     action::app(Message::ExploreIconsLoaded(explore_page, icons))
                 })
                 .await
@@ -967,10 +982,12 @@ impl App {
         };
         let backends = self.backends.clone();
         let limit = self.shown_results();
+        let size = self.icon_size();
         Task::perform(
             async move {
                 tokio::task::spawn_blocking(move || {
-                    let icons = Self::load_icons_for_results(&results, &backends, Some(limit));
+                    let icons =
+                        Self::load_icons_for_results(&results, &backends, Some(limit), size);
                     action::app(Message::CategoryIconsLoaded(categories, icons))
                 })
                 .await
@@ -986,11 +1003,12 @@ impl App {
             None => return Task::none(),
         };
         let backends = self.backends.clone();
+        let size = self.icon_size();
         Task::perform(
             async move {
                 tokio::task::spawn_blocking(move || {
                     // Installed page shows every app, so load all icons (no cap)
-                    let icons = Self::load_icons_for_results(&results, &backends, None);
+                    let icons = Self::load_icons_for_results(&results, &backends, None, size);
                     action::app(Message::InstalledIconsLoaded(icons))
                 })
                 .await
@@ -1007,10 +1025,12 @@ impl App {
         };
         let backends = self.backends.clone();
         let limit = self.shown_results();
+        let size = self.icon_size();
         Task::perform(
             async move {
                 tokio::task::spawn_blocking(move || {
-                    let icons = Self::load_icons_for_results(&results, &backends, Some(limit));
+                    let icons =
+                        Self::load_icons_for_results(&results, &backends, Some(limit), size);
                     action::app(Message::SearchIconsLoaded(input, icons))
                 })
                 .await
@@ -1033,28 +1053,45 @@ impl App {
         results: &[SearchResult],
         backends: &Backends,
         limit: Option<usize>,
+        size: Option<u32>,
     ) -> Vec<(usize, widget::icon::Handle)> {
         let icon_start = Instant::now();
-        let mut icons = Vec::new();
         // Load at most `limit` icons, or all of them when `limit` is None
         let limit = limit.unwrap_or(results.len());
-        for (i, result) in results.iter().enumerate().take(limit) {
-            // Skip results that already have icons (e.g., preserved from previous results)
-            if result.icon_opt.is_some() {
-                continue;
+        let load = |result: &SearchResult| {
+            let path = result.icon_path.clone().or_else(|| {
+                let backend = backends.get(&result.backend_name)?;
+                let appstream_cache = backend
+                    .info_caches()
+                    .iter()
+                    .find(|x| x.source_id == result.info.source_id)?;
+                appstream_cache.icon_path_for_info(&result.info)
+            });
+            match path {
+                // Decoding here keeps it out of the frame that shows the icon first
+                Some(path) => Some(
+                    size.and_then(|size| screenshot_image::decode_icon(&path, size))
+                        .map(|(width, height, pixels)| {
+                            widget::icon::from_raster_pixels(width, height, pixels)
+                        })
+                        .unwrap_or_else(|| widget::icon::from_path(path)),
+                ),
+                None => backends.contains_key(&result.backend_name).then(|| {
+                    log::debug!("failed to get icon from {:?}", result.info.icons);
+                    widget::icon::from_name("package-x-generic")
+                        .size(128)
+                        .handle()
+                }),
             }
-            let Some(backend) = backends.get(&result.backend_name) else {
-                continue;
-            };
-            let appstream_caches = backend.info_caches();
-            let Some(appstream_cache) = appstream_caches
-                .iter()
-                .find(|x| x.source_id == result.info.source_id)
-            else {
-                continue;
-            };
-            icons.push((i, appstream_cache.icon(&result.info)));
-        }
+        };
+        let icons: Vec<_> = results
+            .par_iter()
+            .take(limit)
+            .enumerate()
+            // Skip results that already have icons (e.g., preserved from previous results)
+            .filter(|(_, result)| result.icon_opt.is_none())
+            .filter_map(|(i, result)| Some((i, load(result)?)))
+            .collect();
         log::debug!(
             "icon loading: loaded {} icons in {:?} (background)",
             icons.len(),
@@ -1245,7 +1282,12 @@ impl App {
         );
 
         // The icon of a result may still be missing
-        let icon_opt = icon_opt.or_else(|| self.icon_of(backend_name, &info));
+        let icon_opt = if self.tablet {
+            // Those of the cards are too small for the page of the application
+            self.icon_of(backend_name, &info).or(icon_opt)
+        } else {
+            icon_opt.or_else(|| self.icon_of(backend_name, &info))
+        };
         let sources = self.selected_sources(backend_name, &id, &info);
         let addons = self.selected_addons(backend_name, &id, &info);
         let screenshots = screenshot_image::first_wanted(info.screenshots.len());
@@ -1775,6 +1817,7 @@ impl App {
                             backend_name: *backend_name,
                             id: package.id,
                             icon_opt: Some(package.icon),
+                            icon_path: None,
                             info: package.info,
                             weight: 0,
                         });
@@ -1831,6 +1874,7 @@ impl App {
                             backend_name: *backend_name,
                             id: package.id,
                             icon_opt: Some(package.icon),
+                            icon_path: None,
                             info: package.info,
                             weight: 0,
                         });
@@ -2379,7 +2423,9 @@ impl Application for App {
         // Load cached explore results for instant display
         let cache_start = Instant::now();
         if let Some(cached) = CachedExploreResults::load() {
-            app.explore_results = cached.to_results();
+            // The tablet layout decodes its icons in the background
+            let icons = if app.tablet { 0 } else { MAX_START_ICONS };
+            app.explore_results = cached.to_results(icons);
             // Queue preview images for all explore sections
             app.queue_explore_previews();
             log::info!(
@@ -2402,7 +2448,13 @@ impl Application for App {
             }
         }
 
+        let icons = app
+            .explore_results
+            .keys()
+            .map(|page| app.load_explore_icons(*page));
+        let icons = Task::batch(icons.collect::<Vec<_>>());
         let command = Task::batch([
+            icons,
             app.update_title(),
             app.update_backends(Refresh::No),
             // Run one-time preview cache cleanup in background

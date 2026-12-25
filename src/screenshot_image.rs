@@ -8,7 +8,7 @@
 //! the UI thread never decodes a multi-megapixel PNG mid-frame when the gallery
 //! switches images.
 
-use std::{io::Cursor, sync::OnceLock};
+use std::{io::Cursor, path::Path, sync::OnceLock};
 
 use tokio::sync::Semaphore;
 
@@ -105,6 +105,35 @@ pub fn decode_scaled(
     }
 }
 
+/// Decode an icon and make it as small as it is shown. `None` for a vector graphic or a broken file.
+pub fn decode_icon(path: &Path, size: u32) -> Option<(u32, u32, Vec<u8>)> {
+    let reader = image::ImageReader::open(path)
+        .ok()?
+        .with_guessed_format()
+        .ok()?;
+    let mut rgba = reader.decode().ok()?.into_rgba8();
+    let largest = rgba.width().max(rgba.height());
+    if largest > size {
+        // Transparent pixels have a color, too, which must not get into the edges
+        for pixel in rgba.pixels_mut() {
+            let alpha = u16::from(pixel[3]);
+            for color in &mut pixel.0[..3] {
+                *color = ((u16::from(*color) * alpha + 127) / 255) as u8;
+            }
+        }
+        let part = |length: u32| (length * size / largest).max(1);
+        let (width, height) = (part(rgba.width()), part(rgba.height()));
+        rgba = image::imageops::resize(&rgba, width, height, image::imageops::FilterType::Lanczos3);
+        for pixel in rgba.pixels_mut() {
+            let alpha = u16::from(pixel[3]).max(1);
+            for color in &mut pixel.0[..3] {
+                *color = ((u16::from(*color) * 255 + alpha / 2) / alpha).min(255) as u8;
+            }
+        }
+    }
+    Some((rgba.width(), rgba.height(), rgba.into_raw()))
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
@@ -132,5 +161,25 @@ mod tests {
         // Never enlarged
         assert_eq!(decode_scaled(&png, 1920, 1200).unwrap().0, 1200);
         assert!(decode_scaled(b"no picture", 100, 100).is_none());
+    }
+
+    #[test]
+    fn icons_shrink_without_dark_edges() {
+        let path = std::env::temp_dir().join(format!("store-icon-{}.png", std::process::id()));
+        // The left half is white, the right half is transparent black
+        let icon = image::RgbaImage::from_fn(128, 128, |x, _| {
+            image::Rgba(if x < 61 { [255; 4] } else { [0; 4] })
+        });
+        icon.save(&path).unwrap();
+        let (width, height, rgba) = decode_icon(&path, 96).unwrap();
+        let same = decode_icon(&path, 256).unwrap();
+        std::fs::remove_file(&path).unwrap();
+        assert_eq!((width, height), (96, 96));
+        assert_eq!(rgba.len(), 96 * 96 * 4);
+        for pixel in rgba.chunks_exact(4).filter(|x| x[3] > 16) {
+            assert!(pixel[0] > 230, "dark edge: {pixel:?}");
+        }
+        assert_eq!(same, (128, 128, icon.into_raw()));
+        assert!(decode_icon(&path, 96).is_none());
     }
 }

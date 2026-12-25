@@ -44,12 +44,16 @@ pub const STRIP_HEIGHT: f32 = 300.0;
 const CARD_HEIGHT: f32 = 104.0;
 const CARD_MIN_WIDTH: f32 = 340.0;
 const CARD_ICON: u16 = 64;
+/// `CARD_ICON` on the screen, which has a scale of 1.5
+pub const ICON_PIXELS: u32 = 96;
 const GAP: u16 = 12;
 const MARGIN: u16 = 24;
 /// Pages wider than this place details next to the description
 const WIDE: f32 = 1000.0;
 /// Results on one page. More would be slow to lay out, and nobody scrolls that far.
 pub const MAX_CARDS: usize = 60;
+/// More columns than the start page has on this screen
+pub const MAX_START_COLUMNS: usize = 4;
 /// A longer description starts folded
 const SHORT_TEXT: usize = 700;
 /// Metadata is fetched again when it is older than this
@@ -140,10 +144,19 @@ impl operation::Operation<AbsoluteOffset> for ReadOffset {
     }
 }
 
+/// Rows of cards that a section of the start page has
+pub fn start_page_rows(page: ExplorePage) -> usize {
+    if page == ExplorePage::PopularApps {
+        4
+    } else {
+        2
+    }
+}
+
 /// Number of columns and width of a card
 fn columns(width: f32) -> (usize, f32) {
     let gap = f32::from(GAP);
-    let cols = (((width + gap) / (CARD_MIN_WIDTH + gap)) as usize).clamp(1, 4);
+    let cols = (((width + gap) / (CARD_MIN_WIDTH + gap)) as usize).clamp(1, MAX_START_COLUMNS);
     let card = (width - gap * (cols - 1) as f32) / cols as f32;
     (cols, card.floor())
 }
@@ -899,11 +912,7 @@ impl App {
             let Some(results) = self.explore_results.get(&page).filter(|x| !x.is_empty()) else {
                 continue;
             };
-            let count = if page == ExplorePage::PopularApps {
-                4 * cols
-            } else {
-                2 * cols
-            };
+            let count = start_page_rows(page) * cols;
             // Never a row that is not full
             let count = if results.len() >= count {
                 count

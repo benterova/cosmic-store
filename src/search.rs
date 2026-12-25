@@ -2,6 +2,7 @@
 // SPDX-License-Identifier: GPL-3.0-only
 
 use std::collections::HashMap;
+use std::path::PathBuf;
 use std::sync::Arc;
 use std::time::Instant;
 
@@ -48,6 +49,8 @@ pub struct SearchResult {
     pub backend_name: BackendName,
     pub id: AppId,
     pub icon_opt: Option<widget::icon::Handle>,
+    /// Where the icon is, for results from the cache, which are shown before there are backends to ask
+    pub icon_path: Option<PathBuf>,
     // Info from selected source
     pub info: Arc<AppInfo>,
     pub weight: i64,
@@ -171,18 +174,20 @@ impl CachedExploreResults {
         Self { results: cached }
     }
 
-    pub fn to_results(&self) -> HashMap<ExplorePage, Vec<SearchResult>> {
+    /// Only the first `icons` results of a page get their icon, as each of them is a file to open
+    pub fn to_results(&self, icons: usize) -> HashMap<ExplorePage, Vec<SearchResult>> {
         self.results
             .iter()
             .map(|(page, cached_results)| {
                 let results: Vec<_> = cached_results
                     .iter()
-                    .filter_map(|c| {
+                    .enumerate()
+                    .filter_map(|(i, c)| {
                         // Parse backend name, skip if unknown
                         let backend_name: BackendName = c.backend_name.parse().ok()?;
                         // Create icon from cached path, or use default icon
-                        let icon_opt = Some(match &c.icon_path {
-                            Some(path) => widget::icon::from_path(std::path::PathBuf::from(path)),
+                        let icon_opt = (i < icons).then(|| match &c.icon_path {
+                            Some(path) => widget::icon::from_path(PathBuf::from(path)),
                             None => widget::icon::from_name("package-x-generic")
                                 .size(128)
                                 .handle(),
@@ -191,6 +196,7 @@ impl CachedExploreResults {
                             backend_name,
                             id: c.id.clone(),
                             icon_opt,
+                            icon_path: c.icon_path.as_ref().map(PathBuf::from),
                             info: Arc::new(c.info.clone()),
                             weight: c.weight,
                         })

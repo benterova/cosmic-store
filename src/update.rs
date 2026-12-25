@@ -27,6 +27,7 @@ use crate::backend::{BackendName, Refresh, same_packages};
 use crate::nav::{NavPage, ScrollContext};
 use crate::operation::{Operation, OperationKind, RepositoryAdd};
 use crate::search::{apply_icons_to_results, preserve_icons_from};
+use crate::tablet::{MAX_START_COLUMNS, start_page_rows};
 use crate::{App, DialogPage, GStreamerExitCode, Message, Mode};
 
 impl App {
@@ -289,10 +290,25 @@ impl App {
                 self.dialog_pages.push_back(dialog_page);
             }
             Message::ExplorePage(explore_page_opt) => {
-                self.explore_page_opt = explore_page_opt;
+                let old_page = std::mem::replace(&mut self.explore_page_opt, explore_page_opt);
+                let icons = match (old_page, explore_page_opt) {
+                    _ if !self.tablet => Task::none(),
+                    (_, Some(page)) => self.load_explore_icons(page),
+                    (Some(page), None) => {
+                        // Only the start page is left, so free the icons that it does not show
+                        let count = MAX_START_COLUMNS * start_page_rows(page);
+                        if let Some(results) = self.explore_results.get_mut(&page) {
+                            for result in results.iter_mut().skip(count) {
+                                result.icon_opt = None;
+                            }
+                        }
+                        Task::none()
+                    }
+                    (None, None) => Task::none(),
+                };
                 // Queue initial preview images
                 self.queue_visible_previews(None);
-                return self.update_scroll();
+                return Task::batch([self.update_scroll(), icons]);
             }
             Message::AllExploreResults(mut all_results, cached) => {
                 self.explore_results_handle = None;
@@ -439,6 +455,17 @@ impl App {
                         && let Some(selected) = &mut self.selected_opt
                     {
                         selected.sources = sources;
+                    }
+                    // Until now there was only the small icon of the card
+                    let icon_opt = self
+                        .selected_opt
+                        .as_ref()
+                        .filter(|_| self.tablet)
+                        .and_then(|selected| self.icon_of(selected.backend_name, &selected.info));
+                    if icon_opt.is_some()
+                        && let Some(selected) = &mut self.selected_opt
+                    {
+                        selected.icon_opt = icon_opt;
                     }
                 }
 
