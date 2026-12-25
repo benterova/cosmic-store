@@ -1200,7 +1200,7 @@ impl App {
                         .center_y(strip_height)
                         .class(theme::Container::Card)
                         .apply(cosmic::iced::widget::sensor)
-                        .key(i)
+                        .key((info.source_id.clone(), i))
                         .anticipate(480.0)
                         .on_show(move |_| Message::ScreenshotWanted(i))
                         .into(),
