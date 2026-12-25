@@ -90,7 +90,7 @@ mod explore;
 use nav::{Category, CategoryIndex, NavPage, ScrollContext};
 mod nav;
 
-use search::{CachedExploreResults, GridMetrics, SearchResult, apply_icons_to_results};
+use search::{CachedExploreResults, GridMetrics, LoadedIcon, SearchResult, apply_icons_to_results};
 mod search;
 
 mod storage;
@@ -320,7 +320,7 @@ pub enum Message {
     Back,
     CancelOperation(u64),
     CategoryResults(&'static [Category], Vec<SearchResult>),
-    CategoryIconsLoaded(&'static [Category], Vec<(usize, widget::icon::Handle)>),
+    CategoryIconsLoaded(&'static [Category], Vec<LoadedIcon>),
     CheckUpdates,
     Config(Config),
     DialogCancel,
@@ -331,7 +331,7 @@ pub enum Message {
         HashMap<ExplorePage, Vec<SearchResult>>,
         CachedExploreResults,
     ),
-    ExploreIconsLoaded(ExplorePage, Vec<(usize, widget::icon::Handle)>),
+    ExploreIconsLoaded(ExplorePage, Vec<LoadedIcon>),
     GStreamerExit(GStreamerExitCode),
     GStreamerInstall,
     GStreamerToggle(usize),
@@ -341,7 +341,7 @@ pub enum Message {
     AppsUpdatedStart,
     Installed((BackendName, Vec<(BackendName, Package)>)),
     InstalledResults(Vec<SearchResult>),
-    InstalledIconsLoaded(Vec<(usize, widget::icon::Handle)>),
+    InstalledIconsLoaded(Vec<LoadedIcon>),
     Key(Modifiers, Key, Option<SmolStr>),
     LaunchUrl(String),
     MaybeExit,
@@ -384,7 +384,7 @@ pub enum Message {
     SearchClear,
     SearchInput(String),
     SearchResults(String, Vec<SearchResult>, bool),
-    SearchIconsLoaded(String, Vec<(usize, widget::icon::Handle)>),
+    SearchIconsLoaded(String, Vec<LoadedIcon>),
     SearchSubmit(String),
     Select(
         BackendName,
@@ -1057,12 +1057,13 @@ impl App {
         backends: &Backends,
         limit: Option<usize>,
         size: Option<u32>,
-    ) -> Vec<(usize, widget::icon::Handle)> {
+    ) -> Vec<LoadedIcon> {
         let icon_start = Instant::now();
         // Load at most `limit` icons, or all of them when `limit` is None
         let limit = limit.unwrap_or(results.len());
         let load = |result: &SearchResult| {
-            let path = result.icon_path.clone().or_else(|| {
+            let cached_path = result.icon_path.clone().filter(|x| x.is_file());
+            let path = cached_path.or_else(|| {
                 let backend = backends.get(&result.backend_name)?;
                 let appstream_cache = backend
                     .info_caches()
@@ -1093,7 +1094,7 @@ impl App {
             .enumerate()
             // Skip results that already have icons (e.g., preserved from previous results)
             .filter(|(_, result)| result.icon_opt.is_none())
-            .filter_map(|(i, result)| Some((i, load(result)?)))
+            .filter_map(|(i, result)| Some((i, result.id.clone(), load(result)?)))
             .collect();
         log::debug!(
             "icon loading: loaded {} icons in {:?} (background)",

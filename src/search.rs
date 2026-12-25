@@ -185,18 +185,17 @@ impl CachedExploreResults {
                     .filter_map(|(i, c)| {
                         // Parse backend name, skip if unknown
                         let backend_name: BackendName = c.backend_name.parse().ok()?;
-                        // Create icon from cached path, or use default icon
-                        let icon_opt = (i < icons).then(|| match &c.icon_path {
-                            Some(path) => widget::icon::from_path(PathBuf::from(path)),
-                            None => widget::icon::from_name("package-x-generic")
-                                .size(128)
-                                .handle(),
-                        });
+                        let icon_path = c.icon_path.as_ref().map(PathBuf::from);
+                        // Without a file the icon stays empty, so that it is looked up when there are backends
+                        let icon_opt = icon_path
+                            .clone()
+                            .filter(|x| i < icons && x.is_file())
+                            .map(widget::icon::from_path);
                         Some(SearchResult {
                             backend_name,
                             id: c.id.clone(),
                             icon_opt,
-                            icon_path: c.icon_path.as_ref().map(PathBuf::from),
+                            icon_path,
                             info: Arc::new(c.info.clone()),
                             weight: c.weight,
                         })
@@ -207,6 +206,9 @@ impl CachedExploreResults {
             .collect()
     }
 }
+
+/// Index and id of a result, and its icon
+pub type LoadedIcon = (usize, AppId, widget::icon::Handle);
 
 /// Preserve icons from old results when new results arrive (avoids flicker)
 pub fn preserve_icons_from(old_results: &[SearchResult], new_results: &mut [SearchResult]) {
@@ -223,13 +225,12 @@ pub fn preserve_icons_from(old_results: &[SearchResult], new_results: &mut [Sear
     }
 }
 
-/// Apply loaded icons to search results
-pub fn apply_icons_to_results(
-    results: &mut [SearchResult],
-    icons: Vec<(usize, widget::icon::Handle)>,
-) {
-    for (i, icon) in icons {
-        if let Some(result) = results.get_mut(i) {
+/// Apply loaded icons to search results. The results may have been replaced while the icons were loaded.
+pub fn apply_icons_to_results(results: &mut [SearchResult], icons: Vec<LoadedIcon>) {
+    for (i, id, icon) in icons {
+        if let Some(result) = results.get_mut(i)
+            && result.id == id
+        {
             result.icon_opt = Some(icon);
         }
     }
@@ -323,5 +324,31 @@ impl SearchResult {
     /// Card height including padding
     pub fn card_height(spacing: &cosmic_theme::Spacing) -> f32 {
         21.0 + 21.0 + (spacing.space_xxs as f32) + 17.0 + (spacing.space_xxs as f32) * 2.0
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn icons_go_to_their_own_result_only() {
+        let result = |id: &str| SearchResult {
+            backend_name: BackendName::FlatpakUser,
+            id: AppId::new(id),
+            icon_opt: None,
+            icon_path: None,
+            info: Arc::new(AppInfo::default()),
+            weight: 0,
+        };
+        let icon = |i, id: &str| {
+            let handle = widget::icon::from_svg_bytes(Vec::new());
+            (i, AppId::new(id), handle)
+        };
+        // "b" was at the place of "c" when its icon was asked for
+        let mut results = [result("a"), result("c")];
+        apply_icons_to_results(&mut results, vec![icon(0, "a"), icon(1, "b"), icon(2, "d")]);
+        assert!(results[0].icon_opt.is_some());
+        assert!(results[1].icon_opt.is_none());
     }
 }
