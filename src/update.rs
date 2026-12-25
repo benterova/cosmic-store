@@ -196,7 +196,15 @@ impl App {
                 if self.tablet != config.tablet_mode {
                     self.tablet = config.tablet_mode;
                     self.core.window.show_headerbar = !self.tablet;
-                    return self.explore_results_all();
+                    // Desktop mode shows more results than the tablet layout has icons for
+                    let mut tasks = vec![self.explore_results_all()];
+                    if let Some((input, _)) = &self.search_results {
+                        tasks.push(self.load_search_icons(input.clone()));
+                    }
+                    if let Some((categories, _)) = &self.category_results {
+                        tasks.push(self.load_category_icons(categories));
+                    }
+                    return Task::batch(tasks);
                 }
             }
             Message::Usage(backend_name, usage, data_sizes) => {
