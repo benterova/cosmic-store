@@ -362,6 +362,12 @@ pub enum Message {
     RepositoryAddDialog(BackendName),
     RepositoryRemove(BackendName, Vec<RepositoryRemove>),
     ScrollView(scrollable::Viewport),
+    /// How far a page was scrolled, and the message that waited for it. `None` if there is no such page on the screen
+    ScrolledTo(
+        ScrollContext,
+        Option<scrollable::AbsoluteOffset>,
+        Box<Message>,
+    ),
     SearchActivate,
     SearchClear,
     SearchInput(String),
@@ -499,6 +505,8 @@ pub struct App {
     pub repos_changing: Vec<(BackendName, String, bool)>,
     pub scrollable_id: widget::Id,
     pub scroll_views: HashMap<ScrollContext, scrollable::Viewport>,
+    /// The same for the tablet layout, which asks for it only before it leaves a page
+    pub scroll_offsets: HashMap<ScrollContext, AbsoluteOffset>,
     pub search_active: bool,
     pub search_id: widget::Id,
     pub search_input: String,
@@ -1225,7 +1233,7 @@ impl App {
         Task::batch([self.update_scroll(), self.plan_selected()])
     }
 
-    fn scroll_context(&self) -> ScrollContext {
+    pub fn scroll_context(&self) -> ScrollContext {
         if self.selected_opt.is_some() {
             ScrollContext::Selected
         } else if self.search_results.is_some() {
@@ -1242,17 +1250,22 @@ impl App {
         // Clear unused scroll contexts
         for remove_context in scroll_context.unused_contexts() {
             self.scroll_views.remove(remove_context);
+            self.scroll_offsets.remove(remove_context);
         }
+        let offset = if self.tablet {
+            self.scroll_offsets.get(&scroll_context).copied()
+        } else {
+            self.scroll_views
+                .get(&scroll_context)
+                .map(|viewport| viewport.absolute_offset())
+        };
         scrollable::scroll_to(
             self.scrollable_id.clone(),
-            match self.scroll_views.get(&scroll_context) {
-                Some(viewport) => {
-                    let offset = viewport.absolute_offset();
-                    AbsoluteOffset {
-                        x: Some(offset.x),
-                        y: Some(offset.y),
-                    }
-                }
+            match offset {
+                Some(offset) => AbsoluteOffset {
+                    x: Some(offset.x),
+                    y: Some(offset.y),
+                },
                 // None means "leave unchanged" here, so spell out zero to reset to top
                 None => AbsoluteOffset {
                     x: Some(0.0),
@@ -2290,6 +2303,7 @@ impl Application for App {
             // XX must be a named id or responsive widget will discard the state
             scrollable_id: widget::Id::new("store-scrollable"),
             scroll_views: HashMap::new(),
+            scroll_offsets: HashMap::new(),
             search_active: false,
             search_id: widget::Id::unique(),
             search_input: String::new(),
@@ -2431,6 +2445,7 @@ impl Application for App {
         self.nav_model.activate(id);
         let mut commands = Vec::with_capacity(2);
         self.scroll_views.clear();
+        self.scroll_offsets.clear();
         commands.push(self.update_scroll());
         if let Some(categories) = self
             .nav_model

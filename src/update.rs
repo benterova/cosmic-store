@@ -24,7 +24,7 @@ use cosmic_panel_config::CosmicPanelConfig;
 use rayon::slice::ParallelSliceMut;
 
 use crate::backend::{BackendName, same_packages};
-use crate::nav::NavPage;
+use crate::nav::{NavPage, ScrollContext};
 use crate::operation::{Operation, OperationKind, RepositoryAdd};
 use crate::search::{apply_icons_to_results, preserve_icons_from};
 use crate::{App, DialogPage, GStreamerExitCode, Message, Mode};
@@ -57,6 +57,11 @@ impl App {
                 }
             };
         }
+
+        let message = match self.read_offset_first(message) {
+            Ok(message) => message,
+            Err(task) => return task,
+        };
 
         match message {
             Message::AppTheme(app_theme) => {
@@ -755,6 +760,8 @@ impl App {
             Message::ScrollView(viewport) => {
                 self.scroll_views.insert(self.scroll_context(), viewport);
             }
+            // Unpacked by `read_offset_first`
+            Message::ScrolledTo(..) => {}
             Message::PreviewTick => {
                 let viewport = self.scroll_views.get(&self.scroll_context()).copied();
                 self.queue_visible_previews(viewport.as_ref());
@@ -781,6 +788,10 @@ impl App {
             }
             Message::SearchResults(input, mut results, auto_select) => {
                 if input == self.search_input {
+                    // Results for something else start at the top
+                    if self.search_results.as_ref().is_some_and(|x| x.0 != input) {
+                        self.scroll_offsets.remove(&ScrollContext::SearchResults);
+                    }
                     if let Some((_, old_results)) = &self.search_results {
                         preserve_icons_from(old_results, &mut results);
                     }

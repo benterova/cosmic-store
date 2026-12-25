@@ -11,9 +11,13 @@ use cosmic::{
     cosmic_config::{self, CosmicConfigEntry, cosmic_config_derive::CosmicConfigEntry},
     iced::{
         Alignment, Background, Color, ContentFit, Length, Size,
-        core::text::{Ellipsize, EllipsizeHeightLimit},
+        Rectangle, Vector,
+        core::{
+            text::{Ellipsize, EllipsizeHeightLimit},
+            widget::operation,
+        },
         keyboard::{Key, Modifiers, key::Named},
-        widget::scrollable,
+        widget::scrollable::{self, AbsoluteOffset},
     },
     theme, widget,
 };
@@ -80,6 +84,56 @@ pub fn is_back(key: &Key, modifiers: Modifiers) -> bool {
         Key::Named(Named::ArrowLeft) => modifiers == Modifiers::ALT,
         Key::Named(Named::BrowserBack) => true,
         _ => false,
+    }
+}
+
+/// Whether `message` leaves the current page or replaces what is on it, and scrolls afterwards
+fn moves_page(message: &Message) -> bool {
+    matches!(
+        message,
+        Message::CategoryResults(..)
+            | Message::ExplorePage(_)
+            | Message::SearchResults(..)
+            | Message::Select(..)
+            | Message::SelectCategoryResult(_)
+            | Message::SelectExploreResult(..)
+            | Message::SelectInstalled(_)
+            | Message::SelectSearchResult(_)
+            | Message::SelectUpdates(_)
+            | Message::SelectedSource(_)
+    )
+}
+
+/// Reads how far a scrollable is scrolled
+struct ReadOffset {
+    id: widget::Id,
+    offset: Option<AbsoluteOffset>,
+}
+
+impl operation::Operation<AbsoluteOffset> for ReadOffset {
+    fn traverse(&mut self, operate: &mut dyn FnMut(&mut dyn operation::Operation<AbsoluteOffset>)) {
+        operate(self);
+    }
+
+    fn scrollable(
+        &mut self,
+        id: Option<&widget::Id>,
+        _bounds: Rectangle,
+        _content_bounds: Rectangle,
+        translation: Vector,
+        _state: &mut dyn operation::Scrollable,
+    ) {
+        if id == Some(&self.id) {
+            self.offset = Some(AbsoluteOffset {
+                x: translation.x,
+                y: translation.y,
+            });
+        }
+    }
+
+    fn finish(&self) -> operation::Outcome<AbsoluteOffset> {
+        self.offset
+            .map_or(operation::Outcome::None, operation::Outcome::Some)
     }
 }
 
@@ -250,6 +304,41 @@ impl App {
             ExplorePage::tablet()
         } else {
             ExplorePage::all()
+        }
+    }
+
+    /// The page reports its position only when it is about to change, because each message builds it anew. Returns
+    /// the message to handle now, or the task that brings it back together with the position.
+    pub fn read_offset_first(&mut self, message: Message) -> Result<Message, Task<Message>> {
+        match message {
+            Message::ScrolledTo(context, offset, message) => {
+                if context == self.scroll_context()
+                    && let Some(offset) = offset
+                {
+                    self.scroll_offsets.insert(context, offset);
+                }
+                Ok(*message)
+            }
+            message if self.tablet && moves_page(&message) => {
+                let context = self.scroll_context();
+                let read = ReadOffset {
+                    id: self.scrollable_id.clone(),
+                    offset: None,
+                };
+                let mut message = Some(Box::new(message));
+                // `collect` answers without a window, too, so that the message is never lost
+                Err(cosmic::iced::runtime::task::widget(read)
+                    .collect()
+                    .map(move |offsets| match message.take() {
+                        Some(message) => action::app(Message::ScrolledTo(
+                            context,
+                            offsets.first().copied(),
+                            message,
+                        )),
+                        None => action::none(),
+                    }))
+            }
+            message => Ok(message),
         }
     }
 
@@ -557,7 +646,6 @@ impl App {
                 .width(Length::Fill)
                 .apply(widget::scrollable)
                 .id(self.scrollable_id.clone())
-                .on_scroll(Message::ScrollView)
                 .height(Length::Fill);
             widget::column::with_capacity(2)
                 .push(self.top_bar(size))
@@ -1683,6 +1771,32 @@ mod tests {
         assert_eq!(shorten("first line\nsecond line", 15), Some("first line"));
         // No panic inside of a character
         assert_eq!(shorten("äöüäöüäöü", 4), Some("äöüä"));
+    }
+
+    #[test]
+    fn reads_the_offset_of_its_scrollable_only() {
+        struct Fake;
+        impl operation::Scrollable for Fake {
+            fn snap_to(&mut self, _: scrollable::RelativeOffset<Option<f32>>) {}
+            fn scroll_to(&mut self, _: AbsoluteOffset<Option<f32>>) {}
+            fn scroll_by(&mut self, _: AbsoluteOffset, _: Rectangle, _: Rectangle) {}
+        }
+        use operation::Operation;
+        let mut read = ReadOffset {
+            id: widget::Id::new("page"),
+            offset: None,
+        };
+        let area = Rectangle::with_size(Size::new(10.0, 10.0));
+        let other = widget::Id::new("strip");
+        read.scrollable(Some(&other), area, area, Vector::new(7.0, 0.0), &mut Fake);
+        read.scrollable(None, area, area, Vector::new(7.0, 0.0), &mut Fake);
+        assert!(matches!(read.finish(), operation::Outcome::None));
+        let page = widget::Id::new("page");
+        read.scrollable(Some(&page), area, area, Vector::new(0.0, 120.0), &mut Fake);
+        match read.finish() {
+            operation::Outcome::Some(offset) => assert_eq!(offset.y, 120.0),
+            _ => panic!("no offset"),
+        }
     }
 
     #[test]
