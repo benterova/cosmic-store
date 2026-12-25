@@ -8,9 +8,12 @@
 //! the UI thread never decodes a multi-megapixel PNG mid-frame when the gallery
 //! switches images.
 
-use std::{io::Cursor, path::Path, sync::OnceLock};
+use std::{io::Cursor, path::Path, sync::OnceLock, time::Duration};
 
 use tokio::sync::Semaphore;
+
+/// A server that is silent for this long must not keep the other pictures waiting
+const TIMEOUT: Duration = Duration::from_secs(20);
 
 /// One client for all pictures, so that they share connections and certificates
 pub fn client() -> reqwest::Result<reqwest::Client> {
@@ -18,7 +21,10 @@ pub fn client() -> reqwest::Result<reqwest::Client> {
     if let Some(client) = CLIENT.get() {
         return Ok(client.clone());
     }
-    let client = reqwest::Client::builder().build()?;
+    let client = reqwest::Client::builder()
+        .connect_timeout(TIMEOUT)
+        .read_timeout(TIMEOUT)
+        .build()?;
     Ok(CLIENT.get_or_init(|| client).clone())
 }
 
