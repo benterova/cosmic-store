@@ -195,6 +195,7 @@ show-less = Show less
 about-app = About this app
 whats-new = What is new in { $version }
 up-to-date = Everything is up to date
+updates-failed = Updates could not be checked. Are you online?
 updates-count = { $count ->
     [one] { $count } update
    *[other] { $count } updates

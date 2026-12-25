@@ -405,6 +405,8 @@ pub enum Message {
     ToggleContextPage(ContextPage),
     UpdateAll,
     Updates((BackendName, Vec<(BackendName, Package)>)),
+    /// A backend could not find out what its updates are
+    UpdatesFailed(BackendName),
     WindowClose,
     WindowNew,
     SelectPlacement(cosmic::widget::segmented_button::Entity),
@@ -543,6 +545,10 @@ pub struct App {
     pub apps_outdated: bool,
     /// When a backend listed its updates last
     pub updates_checked: Option<Instant>,
+    /// The list before the current check, for backends that cannot be asked now
+    pub updates_before: Vec<(BackendName, Package)>,
+    /// Backends whose last check failed, so that their part of `updates` is old
+    pub updates_failed: BTreeSet<BackendName>,
     pub uninstall_purge_data: bool,
     /// Use the layout for touch screens
     pub tablet: bool,
@@ -1673,27 +1679,28 @@ impl App {
         let task = abortable_blocking_task(&mut handle, move |cancel| {
             log::debug!("update_backend_updates {backend_name}: starting");
             let collect_start = Instant::now();
-            let updates: Vec<_> = {
-                let start = Instant::now();
-                let result: Vec<_> = match backend.updates() {
-                    Ok(packages) => packages
-                        .into_iter()
-                        .map(|package| (backend_name, package))
-                        .collect(),
-                    Err(err) => {
-                        log::error!("failed to list updates: {}", err);
-                        Vec::new()
-                    }
-                };
-                let duration = start.elapsed();
-                log::info!("loaded updates from {} in {:?}", backend_name, duration);
-                result
-            };
+            let result = backend.updates();
+            log::info!(
+                "loaded updates from {} in {:?}",
+                backend_name,
+                collect_start.elapsed()
+            );
 
             if cancel.load(atomic::Ordering::Relaxed) {
                 log::info!("cancelling update_backend_updates: {backend_name}");
                 return None;
             }
+
+            let updates: Vec<_> = match result {
+                Ok(packages) => packages
+                    .into_iter()
+                    .map(|package| (backend_name, package))
+                    .collect(),
+                Err(err) => {
+                    log::error!("failed to list updates: {}", err);
+                    return Some(Message::UpdatesFailed(backend_name));
+                }
+            };
 
             log::debug!(
                 "update_backend_updates {backend_name}: collected {} packages in {:?}",
@@ -2401,6 +2408,8 @@ impl Application for App {
             update_apps_scheduled: false,
             apps_outdated: false,
             updates_checked: None,
+            updates_before: Vec::new(),
+            updates_failed: BTreeSet::new(),
             update_apps_in_progress: false,
             uninstall_purge_data: false,
             tablet,
@@ -2549,6 +2558,7 @@ impl Application for App {
             && self.updates.is_some()
             // The list is asked for again after each operation, too, so looking at it does not have to cost that much
             && (!self.tablet
+                || !self.updates_failed.is_empty()
                 || self
                     .updates_checked
                     .is_none_or(|x| x.elapsed() > tablet::UPDATES_AGE))

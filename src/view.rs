@@ -1036,7 +1036,13 @@ impl App {
                                                 .padding([space_l, 0])
                                                 .width(Length::Fill)
                                                 .align_x(Alignment::Center)
-                                                .push(widget::text::body(fl!("no-updates")))
+                                                .push(widget::text::body(
+                                                    if self.updates_failed.is_empty() {
+                                                        fl!("no-updates")
+                                                    } else {
+                                                        fl!("updates-failed")
+                                                    },
+                                                ))
                                                 .push(
                                                     widget::button::standard(fl!(
                                                         "check-for-updates"
@@ -1067,6 +1073,10 @@ impl App {
                                         .align_items(Alignment::Center)
                                         .padding(title_padding),
                                     );
+                                    if !self.updates_failed.is_empty() {
+                                        column =
+                                            column.push(widget::text::body(fl!("updates-failed")));
+                                    }
                                 }
 
                                 let GridMetrics {

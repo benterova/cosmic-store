@@ -1572,8 +1572,14 @@ impl App {
         let Some(updates) = &self.updates else {
             return loading_page(height);
         };
+        let failed = !self.updates_failed.is_empty();
         if updates.is_empty() {
-            return message_page(fl!("up-to-date"), Some(check()), height);
+            let text = if failed {
+                fl!("updates-failed")
+            } else {
+                fl!("up-to-date")
+            };
+            return message_page(text, Some(check()), height);
         }
         let busy = self
             .pending_operations
@@ -1596,6 +1602,9 @@ impl App {
                     .spacing(GAP)
                     .align_y(Alignment::Center),
             );
+        if failed {
+            column = column.push(warning(fl!("updates-failed"), None));
+        }
         for (i, (backend_name, package)) in updates.iter().enumerate() {
             let info = &package.info;
             let detail = if package.id.is_system() {

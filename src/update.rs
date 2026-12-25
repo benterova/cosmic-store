@@ -240,7 +240,8 @@ impl App {
                     log::info!("periodic background update check triggered");
                 }
                 //TODO: this only checks updates if they have already been checked
-                if self.updates.take().is_some() {
+                if let Some(updates) = self.updates.take() {
+                    self.updates_before = updates;
                     if self.pending_operations.is_empty() {
                         return self.update_backends(Refresh::Now);
                     } else {
@@ -1212,6 +1213,8 @@ impl App {
             Message::Updates((backend_name, updates)) => {
                 self.pending_backend_updates.remove(&backend_name);
                 self.updates_checked = Some(Instant::now());
+                self.updates_failed.remove(&backend_name);
+                self.updates_before.retain(|x| x.0 != backend_name);
                 let mut updates = match self.updates.take() {
                     Some(mut existing) => {
                         existing.retain(|(backend, _)| *backend != backend_name);
@@ -1232,6 +1235,24 @@ impl App {
                 });
 
                 self.updates = Some(updates);
+                self.waiting_updates
+                    .retain(|(name, _, _)| *name != backend_name);
+            }
+            Message::UpdatesFailed(backend_name) => {
+                self.pending_backend_updates.remove(&backend_name);
+                self.updates_failed.insert(backend_name);
+                let updates = self.updates.get_or_insert_default();
+                updates.extend(self.updates_before.extract_if(.., |x| x.0 == backend_name));
+                // What was updated or removed since is not in the list any more
+                let done = &self.waiting_updates;
+                updates.retain(|(name, package)| {
+                    *name != backend_name
+                        || !done.iter().any(|(name, source_id, id)| {
+                            *name == backend_name
+                                && *source_id == package.info.source_id
+                                && *id == package.id
+                        })
+                });
                 self.waiting_updates
                     .retain(|(name, _, _)| *name != backend_name);
             }
