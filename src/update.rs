@@ -249,7 +249,8 @@ impl App {
                 }
                 //TODO: this only checks updates if they have already been checked
                 if let Some(updates) = self.updates.take() {
-                    self.updates_before = updates;
+                    // Those of a backend that has not answered yet are still in there
+                    self.updates_before.extend(updates);
                     if self.pending_operations.is_empty() {
                         return self.update_backends(Refresh::Now);
                     } else {
