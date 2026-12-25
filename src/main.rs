@@ -162,6 +162,9 @@ fn main() -> Result<(), Box<dyn std::error::Error>> {
     settings = settings.theme(config.app_theme.theme());
     settings = settings.size_limits(Limits::NONE.min_width(420.0).min_height(300.0));
     settings = settings.exit_on_close(false);
+    // Only arcs and other meshes need it, and it costs a second, fourfold buffer of the whole window. The store draws
+    // no meshes, so use `indeterminate_linear` instead of `indeterminate_circular`.
+    settings = settings.antialiasing(false);
 
     let mut flags = Flags {
         subcommand_opt: cli.subcommand_opt,
@@ -2764,7 +2767,7 @@ impl Application for App {
                     || !self.waiting_installed.is_empty()
                     || !self.waiting_updates.is_empty()
                 {
-                    widgets.push(cosmic::widget::indeterminate_circular().size(20.0).into());
+                    widgets.push(widget::indeterminate_linear().width(48.0).into());
                 }
 
                 widgets.push(manage_repositories.into());

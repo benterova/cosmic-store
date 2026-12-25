@@ -163,7 +163,7 @@ impl Package {
 impl App {
     fn loading_indicator(&self, text: &str) -> Element<'_, Message> {
         widget::column::with_capacity(2)
-            .push(widget::indeterminate_circular())
+            .push(widget::indeterminate_linear().width(120.0))
             .push(widget::text(text.to_string()))
             .spacing(theme::spacing().space_s)
             .align_x(Alignment::Center)

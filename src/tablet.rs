@@ -877,7 +877,7 @@ impl App {
                 .into();
         }
         if self.is_waiting(backend_name, id) {
-            return widget::container(widget::indeterminate_circular().size(28.0))
+            return widget::container(widget::indeterminate_linear().width(120.0))
                 .center_y(TOUCH)
                 .into();
         }
@@ -1121,7 +1121,7 @@ impl App {
         let control: Element<_> = if let Some((_, part)) = self.progress_of(backend_name, id) {
             widget::container(bar(part)).width(120).into()
         } else if self.is_waiting(backend_name, id) {
-            widget::indeterminate_circular().size(24.0).into()
+            widget::indeterminate_linear().width(80.0).into()
         } else if self.is_installed(backend_name, id, info) {
             action_button(
                 fl!("uninstall"),
@@ -1504,7 +1504,7 @@ impl App {
             if let Some((_, part)) = self.progress_of(*backend_name, &package.id) {
                 row = row.push(widget::container(bar(part)).width(160));
             } else if self.is_waiting(*backend_name, &package.id) {
-                row = row.push(widget::indeterminate_circular().size(24.0));
+                row = row.push(widget::indeterminate_linear().width(80.0));
             } else {
                 row = row
                     .push(icon_button(
@@ -1634,8 +1634,8 @@ fn message_page<'a>(
 }
 
 fn loading_page<'a>(height: f32) -> Element<'a, Message> {
-    widget::indeterminate_circular()
-        .size(40.0)
+    widget::indeterminate_linear()
+        .width(120.0)
         .apply(widget::container)
         .center_x(Length::Fill)
         .center_y(height)
