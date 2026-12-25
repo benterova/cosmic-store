@@ -350,6 +350,8 @@ pub enum Message {
     RefreshIfOld,
     ScreenshotFull(usize, String, u32, u32, Vec<u8>),
     ScreenshotOpen(usize),
+    /// The place of this screenshot came near the visible part of the page
+    ScreenshotWanted(usize),
     SelectNavPage(NavPage),
     ShowMore(bool),
     TabletMode(tablet::CompositorConfig),
@@ -460,6 +462,8 @@ pub struct Selected {
     pub icon_opt: Option<widget::icon::Handle>,
     pub info: Arc<AppInfo>,
     pub screenshot_images: HashMap<usize, widget::image::Handle>,
+    /// Screenshots that were looked at or may be soon. Only these are loaded in the tablet layout.
+    pub screenshots_wanted: BTreeSet<usize>,
     pub screenshot_shown: usize,
     pub screenshot_gallery: bool,
     pub sources: Vec<SelectedSource>,
@@ -1213,12 +1217,14 @@ impl App {
 
         let sources = self.selected_sources(backend_name, &id, &info);
         let addons = self.selected_addons(backend_name, &id, &info);
+        let screenshots = screenshot_image::first_wanted(info.screenshots.len());
         self.selected_opt = Some(Selected {
             backend_name,
             id,
             icon_opt,
             info,
             screenshot_images: HashMap::new(),
+            screenshots_wanted: screenshots.into_iter().collect(),
             screenshot_shown: 0,
             screenshot_gallery: false,
             sources,
@@ -3229,6 +3235,9 @@ impl Application for App {
         if let Some(selected) = &self.selected_opt {
             let version = selected.info.version().to_string();
             for (screenshot_i, screenshot) in selected.info.screenshots.iter().enumerate() {
+                if self.tablet && !selected.screenshots_wanted.contains(&screenshot_i) {
+                    continue;
+                }
                 let url = screenshot.url.clone();
                 let version = version.clone();
                 subscriptions.push(Subscription::run_with(
@@ -3250,9 +3259,15 @@ impl Application for App {
                                     return pending().await;
                                 }
 
-                                log::debug!("screenshot fetch: {}", url);
-                                match reqwest::get(&url).await {
-                                    Ok(response) => match response.bytes().await {
+                                let bytes = async {
+                                    // Released at the end of the download
+                                    let _permit = screenshot_image::DOWNLOADS.acquire().await;
+                                    log::debug!("screenshot fetch: {}", url);
+                                    let request = screenshot_image::client()?.get(&url);
+                                    Ok(request.send().await?.bytes().await)
+                                };
+                                match bytes.await {
+                                    Ok(bytes) => match bytes {
                                         Ok(bytes) => {
                                             let data = bytes.to_vec();
                                             // Save to cache
@@ -3284,7 +3299,7 @@ impl Application for App {
                                             );
                                         }
                                     },
-                                    Err(err) => {
+                                    Err::<_, reqwest::Error>(err) => {
                                         log::warn!(
                                             "failed to request screenshot from {}: {}",
                                             url,
@@ -3310,7 +3325,10 @@ impl Application for App {
                     let pending = preview_cache::take_pending();
                     for (url, version) in &pending {
                         log::debug!("preview fetch: {}", url);
-                        if let Ok(resp) = reqwest::get(url).await {
+                        let Ok(client) = screenshot_image::client() else {
+                            continue;
+                        };
+                        if let Ok(resp) = client.get(url).send().await {
                             if let Ok(bytes) = resp.bytes().await {
                                 bytes_since_limit_check += bytes.len() as u64;
                                 let _ = preview_cache::save_to_cache(url, version, &bytes);

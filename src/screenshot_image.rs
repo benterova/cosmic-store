@@ -4,11 +4,45 @@
 //! Off-thread decoding and downscaling of screenshot images.
 //!
 //! Adapted from cosmic-files' `large_image.rs`: raster screenshots are decoded
-//! to RGBA and downscaled (Lanczos3) to roughly the on-screen display size, so
+//! to RGBA and downscaled to roughly the on-screen display size, so
 //! the UI thread never decodes a multi-megapixel PNG mid-frame when the gallery
 //! switches images.
 
-use std::io::Cursor;
+use std::{io::Cursor, sync::OnceLock};
+
+use tokio::sync::Semaphore;
+
+/// One client for all pictures, so that they share connections and certificates
+pub fn client() -> reqwest::Result<reqwest::Client> {
+    static CLIENT: OnceLock<reqwest::Client> = OnceLock::new();
+    if let Some(client) = CLIENT.get() {
+        return Ok(client.clone());
+    }
+    let client = reqwest::Client::builder().build()?;
+    Ok(CLIENT.get_or_init(|| client).clone())
+}
+
+/// Downloads of screenshots at the same time
+pub static DOWNLOADS: Semaphore = Semaphore::const_new(2);
+
+/// Screenshots that are decoded at the same time. Each takes several megabytes and a whole core.
+pub static DECODERS: Semaphore = Semaphore::const_new(2);
+
+/// Screenshots of an application that are loaded before the user looks for more
+const FIRST: usize = 4;
+
+/// The screenshots to load when the page of an application opens
+pub fn first_wanted(count: usize) -> Vec<usize> {
+    (0..count.min(FIRST)).collect()
+}
+
+/// The shown screenshot and its neighbours, which a swipe reaches in either direction
+pub fn wanted_around(shown: usize, count: usize) -> Vec<usize> {
+    if count == 0 {
+        return Vec::new();
+    }
+    vec![shown, (shown + 1) % count, (shown + count - 1) % count]
+}
 
 /// Decode at up to this multiple of the display size, so the image still looks
 /// crisp if the window grows a little or the GPU upscales slightly.
@@ -61,11 +95,42 @@ pub fn decode_scaled(
                 &rgba,
                 target_w,
                 target_h,
-                image::imageops::FilterType::Lanczos3,
+                // Sharp enough, as it averages over all pixels and the reduction is small
+                image::imageops::FilterType::Triangle,
             );
             let (w, h) = (resized.width(), resized.height());
             Some((w, h, resized.into_raw()))
         }
         None => Some((orig_width, orig_height, rgba.into_raw())),
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn wants_what_can_be_seen_next() {
+        assert_eq!(first_wanted(2), [0, 1]);
+        assert_eq!(first_wanted(20), [0, 1, 2, 3]);
+        assert_eq!(wanted_around(0, 6), [0, 1, 5]);
+        assert_eq!(wanted_around(5, 6), [5, 0, 4]);
+        assert_eq!(wanted_around(0, 1), [0, 0, 0]);
+        assert!(wanted_around(0, 0).is_empty());
+    }
+
+    #[test]
+    fn decodes_in_the_size_of_the_display() {
+        let mut png = Vec::new();
+        image::RgbaImage::from_pixel(1200, 600, image::Rgba([10, 20, 30, 255]))
+            .write_to(&mut Cursor::new(&mut png), image::ImageFormat::Png)
+            .unwrap();
+        let (width, height, rgba) = decode_scaled(&png, 1280, 200).unwrap();
+        assert_eq!((width, height), (600, 300));
+        assert_eq!(rgba.len(), 600 * 300 * 4);
+        assert_eq!(rgba[..4], [10, 20, 30, 255]);
+        // Never enlarged
+        assert_eq!(decode_scaled(&png, 1920, 1200).unwrap().0, 1200);
+        assert!(decode_scaled(b"no picture", 100, 100).is_none());
     }
 }

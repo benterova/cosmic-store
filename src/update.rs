@@ -156,6 +156,11 @@ impl App {
                     return self.load_full_screenshot();
                 }
             }
+            Message::ScreenshotWanted(i) => {
+                if let Some(selected) = &mut self.selected_opt {
+                    selected.screenshots_wanted.insert(i);
+                }
+            }
             Message::ScreenshotFull(i, url, width, height, rgba) => {
                 if let Some(selected) = &mut self.selected_opt
                     && selected.screenshot_gallery
@@ -1017,8 +1022,20 @@ impl App {
                             (size.width as u32, height as u32)
                         })
                         .unwrap_or((1920, 1080));
-                    return Task::perform(
+                    // The gallery may have been waiting for the file
+                    let full = match &self.selected_opt {
+                        Some(x)
+                            if x.screenshot_gallery
+                                && x.screenshot_shown == i
+                                && x.screenshot_full.is_none() =>
+                        {
+                            self.load_full_screenshot()
+                        }
+                        _ => Task::none(),
+                    };
+                    let strip = Task::perform(
                         async move {
+                            let _permit = crate::screenshot_image::DECODERS.acquire().await;
                             tokio::task::spawn_blocking(move || {
                                 crate::screenshot_image::decode_scaled(&data, display_w, display_h)
                                     .map(|(w, h, rgba)| {
@@ -1033,6 +1050,7 @@ impl App {
                         },
                         |x| x,
                     );
+                    return Task::batch([full, strip]);
                 }
             }
             Message::SelectedScreenshotDecoded(i, url, width, height, rgba) => {

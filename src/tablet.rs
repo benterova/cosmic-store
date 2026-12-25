@@ -31,6 +31,7 @@ use crate::{
     nav::NavPage,
     operation::{Operation, OperationKind},
     preview_cache,
+    screenshot_image::wanted_around,
     search::SearchResult,
     storage::{Estimate, Space, Verdict, directory_size, format_size},
     swipe::{Swipe, swipe_area},
@@ -617,6 +618,9 @@ impl App {
         };
         selected.screenshot_full = None;
         let i = selected.screenshot_shown;
+        selected
+            .screenshots_wanted
+            .extend(wanted_around(i, selected.info.screenshots.len()));
         let Some(screenshot) = selected.info.screenshots.get(i) else {
             return Task::none();
         };
@@ -1137,6 +1141,10 @@ impl App {
                         .center_x(480.0)
                         .center_y(STRIP_HEIGHT)
                         .class(theme::Container::Card)
+                        .apply(cosmic::iced::widget::sensor)
+                        .key(i)
+                        .anticipate(480.0)
+                        .on_show(move |_| Message::ScreenshotWanted(i))
                         .into(),
                 }
             });
